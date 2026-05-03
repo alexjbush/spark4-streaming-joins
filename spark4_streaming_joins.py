@@ -421,6 +421,11 @@ def _key_fields(key_cols: List[str], specs: List[InputSpec]) -> List[T.StructFie
 
 def _data_fields(spec: InputSpec, key_cols: List[str]) -> T.StructType:
     """Return the sub-schema of *non-key* fields for ``spec``."""
+    if spec.schema is None:
+        raise ValueError(
+            f"InputSpec '{spec.name}' has no schema. Provide schema= explicitly "
+            f"or use StreamInput(df, ...) to infer the schema from a DataFrame."
+        )
     return T.StructType(
         [f for f in spec.schema.fields if f.name not in key_cols]
     )
@@ -437,6 +442,11 @@ def _build_flat_column_map(
     """
     name_counts: Dict[str, int] = {}
     for spec in specs:
+        if spec.schema is None:
+            raise ValueError(
+                f"InputSpec '{spec.name}' has no schema. Provide schema= explicitly "
+                f"or use StreamInput(df, ...) to infer the schema from a DataFrame."
+            )
         for f in spec.schema.fields:
             if f.name not in key_cols:
                 name_counts[f.name] = name_counts.get(f.name, 0) + 1
@@ -772,6 +782,11 @@ def make_variant_output(
     return _emit
 
 
+def _is_custom_formatter(output_mode: Any) -> bool:
+    """Return True when output_mode is a user-supplied callable (not an OutputMode enum)."""
+    return callable(output_mode) and not isinstance(output_mode, OutputMode)
+
+
 # ---------------------------------------------------------------------------
 # Core stateful processor
 # ---------------------------------------------------------------------------
@@ -847,7 +862,7 @@ class StreamingJoinProcessor(StatefulProcessor):
 
         # Determine the emit function.
         # A custom formatter is any callable that is NOT an OutputMode enum value.
-        if callable(output_mode) and not isinstance(output_mode, OutputMode):
+        if _is_custom_formatter(output_mode):
             self._output_mode: Optional[OutputMode] = None
             self._emit_fn: "OutputFormatter" = output_mode
         else:
@@ -1272,12 +1287,14 @@ def make_transform_with_state(
     -------
     callable ``(DataFrame) -> DataFrame``
     """
-    is_custom = callable(output_mode) and not isinstance(output_mode, OutputMode)
+    is_custom = _is_custom_formatter(output_mode)
 
     if is_custom:
         if output_schema is None:
             raise ValueError(
-                "output_schema is required when output_mode is a custom formatter callable"
+                "output_schema is required when output_mode is a custom formatter callable. "
+                "Either provide an explicit output_schema= or use one of the built-in "
+                "OutputMode values (OutputMode.STRUCT, OutputMode.FLAT, OutputMode.VARIANT)."
             )
         internal_schema = output_schema
         apply_variant_postprocess = False

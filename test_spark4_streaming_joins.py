@@ -260,6 +260,26 @@ class TestStreamInput:
             StreamInput(df, "order", max_count=1, sub_key_cols=["order_id"])
 
 
+class TestInputSpecSchemaNone:
+    """Test that InputSpec with schema=None raises a clear error when schema is required."""
+
+    def test_build_flat_schema_raises_on_none_schema(self):
+        spec = InputSpec("a")
+        with pytest.raises(ValueError, match="no schema"):
+            build_flat_schema(["id"], [spec])
+
+    def test_build_struct_schema_raises_on_none_schema(self):
+        spec = InputSpec("a")
+        with pytest.raises(ValueError, match="no schema"):
+            build_struct_schema(["id"], [spec])
+
+    def test_processor_raises_on_none_schema(self):
+        spec = InputSpec("a")
+        output_schema = T.StructType([T.StructField("id", T.StringType())])
+        with pytest.raises(ValueError, match="no schema"):
+            StreamingJoinProcessor(["id"], [spec], output_schema)
+
+
 # ---------------------------------------------------------------------------
 # 1b. make_sequence_comparator
 # ---------------------------------------------------------------------------
@@ -1448,7 +1468,6 @@ class TestCustomOutputFormatter:
 
         with pytest.raises(ValueError, match="output_schema is required"):
             make_transform_with_state(KEY_COLS, ALL_SPECS, output_mode=my_fmt)
-
     def test_make_struct_output_infers_schema(self):
         """make_struct_output with no explicit schema still produces correct rows."""
         emit = make_struct_output(KEY_COLS, ALL_SPECS)
