@@ -43,6 +43,7 @@ from spark4_streaming_joins import (
     build_variant_schema,
     make_pack_to_struct_transform,
     make_pack_to_variant_transform,
+    make_sequence_comparator,
     make_transform_with_state,
     pack_to_struct,
     pack_to_variant,
@@ -146,6 +147,79 @@ class TestInputSpecValidation:
         assert spec.min_count == 0
         assert spec.max_count == 1
         assert spec.transform is None
+        assert spec.sub_key_cols is None
+        assert spec.order_cols is None
+        assert spec.comparator is None
+
+    def test_sub_key_cols_requires_max_count_none(self):
+        with pytest.raises(ValueError, match="sub_key_cols"):
+            InputSpec("a", ORDER_SCHEMA, max_count=1, sub_key_cols=["customer"])
+
+    def test_sub_key_cols_valid_with_max_count_none(self):
+        spec = InputSpec("a", ORDER_SCHEMA, max_count=None, sub_key_cols=["customer"])
+        assert spec.sub_key_cols == ["customer"]
+
+    def test_order_cols_auto_builds_comparator(self):
+        spec = InputSpec("a", ORDER_SCHEMA, order_cols=["total"])
+        assert spec.comparator is not None
+        # comparator should return True when first record has higher total
+        assert spec.comparator({"total": 10}, {"total": 5}) is True
+        assert spec.comparator({"total": 5}, {"total": 10}) is False
+
+    def test_explicit_comparator_not_overridden(self):
+        custom = lambda a, b: False
+        spec = InputSpec("a", ORDER_SCHEMA, comparator=custom)
+        assert spec.comparator is custom
+
+
+# ---------------------------------------------------------------------------
+# 1b. make_sequence_comparator
+# ---------------------------------------------------------------------------
+
+
+class TestMakeSequenceComparator:
+    def test_single_col_greater(self):
+        cmp = make_sequence_comparator(["total"])
+        assert cmp({"total": 10}, {"total": 5}) is True
+
+    def test_single_col_less(self):
+        cmp = make_sequence_comparator(["total"])
+        assert cmp({"total": 5}, {"total": 10}) is False
+
+    def test_single_col_equal_exclude(self):
+        cmp = make_sequence_comparator(["total"])
+        assert cmp({"total": 5}, {"total": 5}) is False
+
+    def test_single_col_equal_include(self):
+        cmp = make_sequence_comparator(["total"], include_equal=True)
+        assert cmp({"total": 5}, {"total": 5}) is True
+
+    def test_major_minor_major_decides(self):
+        cmp = make_sequence_comparator(["year", "month"])
+        assert cmp({"year": 2025, "month": 1}, {"year": 2024, "month": 12}) is True
+        assert cmp({"year": 2024, "month": 12}, {"year": 2025, "month": 1}) is False
+
+    def test_major_minor_minor_decides(self):
+        cmp = make_sequence_comparator(["year", "month"])
+        assert cmp({"year": 2024, "month": 6}, {"year": 2024, "month": 3}) is True
+        assert cmp({"year": 2024, "month": 3}, {"year": 2024, "month": 6}) is False
+
+    def test_none_val_in_a_is_less(self):
+        cmp = make_sequence_comparator(["total"])
+        assert cmp({"total": None}, {"total": 5}) is False
+
+    def test_none_val_in_b_is_less(self):
+        cmp = make_sequence_comparator(["total"])
+        assert cmp({"total": 5}, {"total": None}) is True
+
+    def test_both_none_equal_exclude(self):
+        cmp = make_sequence_comparator(["total"])
+        assert cmp({"total": None}, {"total": None}) is False
+
+    def test_three_columns(self):
+        cmp = make_sequence_comparator(["a", "b", "c"])
+        # tie on a and b, c decides
+        assert cmp({"a": 1, "b": 1, "c": 3}, {"a": 1, "b": 1, "c": 2}) is True
 
 
 # ---------------------------------------------------------------------------
@@ -280,14 +354,24 @@ class TestBuildStructSchema:
         assert struct_fields["order"].nullable is True
         assert struct_fields["item"].nullable is True
 
-    def test_nested_struct_fields(self):
+    def test_max_count_one_produces_struct(self):
         schema = build_struct_schema(KEY_COLS, ALL_SPECS)
-        order_struct = schema["order"].dataType
-        assert isinstance(order_struct, T.StructType)
-        nested_names = [f.name for f in order_struct.fields]
+        order_type = schema["order"].dataType
+        assert isinstance(order_type, T.StructType)
+        nested_names = [f.name for f in order_type.fields]
         assert "customer" in nested_names
         assert "total" in nested_names
         assert "order_id" not in nested_names
+
+    def test_max_count_none_produces_array_of_struct(self):
+        schema = build_struct_schema(KEY_COLS, ALL_SPECS)
+        item_type = schema["item"].dataType
+        assert isinstance(item_type, T.ArrayType)
+        assert isinstance(item_type.elementType, T.StructType)
+        elem_names = [f.name for f in item_type.elementType.fields]
+        assert "sku" in elem_names
+        assert "qty" in elem_names
+        assert "order_id" not in elem_names
 
 
 class TestBuildVariantSchema:
@@ -497,22 +581,49 @@ class TestProcessorFormatStruct:
 
     def test_struct_format_basic(self):
         key_values = {"order_id": "O1"}
+        # max_count=1 spec gets a single dict; max_count=None spec gets a list
         data_by_type = {
             "order": {"customer": "Alice", "total": 50.0},
-            "item": {"sku": "X1", "qty": 2},
+            "item": [{"sku": "X1", "qty": 2}],
         }
         row = self.processor._format_struct(key_values, data_by_type)
         assert row["order_id"] == "O1"
         assert row["order"]["customer"] == "Alice"
         assert row["order"]["total"] == 50.0
-        assert row["item"]["sku"] == "X1"
-        assert row["item"]["qty"] == 2
+        # item is an array column with one element
+        assert isinstance(row["item"], list)
+        assert len(row["item"]) == 1
+        assert row["item"][0]["sku"] == "X1"
+        assert row["item"][0]["qty"] == 2
 
-    def test_struct_format_none_optional(self):
+    def test_struct_format_multiple_items(self):
         key_values = {"order_id": "O1"}
-        data_by_type = {"order": {"customer": "Alice", "total": 50.0}, "item": None}
+        data_by_type = {
+            "order": {"customer": "Alice", "total": 50.0},
+            "item": [{"sku": "X1", "qty": 1}, {"sku": "X2", "qty": 3}],
+        }
+        row = self.processor._format_struct(key_values, data_by_type)
+        assert len(row["item"]) == 2
+        skus = {r["sku"] for r in row["item"]}
+        assert skus == {"X1", "X2"}
+
+    def test_struct_format_none_optional_one_side(self):
+        key_values = {"order_id": "O1"}
+        data_by_type = {
+            "order": None,
+            "item": [{"sku": "X1", "qty": 2}],
+        }
         row = self.processor._format_struct(key_values, data_by_type)
         assert row["order_id"] == "O1"
+        assert row["order"] is None
+
+    def test_struct_format_none_optional_many_side(self):
+        key_values = {"order_id": "O1"}
+        data_by_type = {
+            "order": {"customer": "Alice", "total": 50.0},
+            "item": [],  # optional many-side with no records
+        }
+        row = self.processor._format_struct(key_values, data_by_type)
         assert row["item"] is None
 
 
@@ -527,26 +638,35 @@ class TestProcessorFormatVariant:
 
     def test_variant_format_basic(self):
         key_values = {"order_id": "O1"}
+        # max_count=None spec gets a list of dicts
         data_by_type = {
             "order": {"customer": "Alice", "total": 50.0},
-            "item": {"sku": "X1", "qty": 2},
+            "item": [{"sku": "X1", "qty": 2}],
         }
         row = self.processor._format_variant(key_values, data_by_type)
         assert row["order_id"] == "O1"
         order_json = json.loads(row["order"])
         assert order_json["customer"] == "Alice"
+        # item is emitted as a JSON array
         item_json = json.loads(row["item"])
-        assert item_json["sku"] == "X1"
+        assert isinstance(item_json, list)
+        assert item_json[0]["sku"] == "X1"
 
-    def test_variant_format_none_optional(self):
+    def test_variant_format_none_optional_one_side(self):
         key_values = {"order_id": "O1"}
-        data_by_type = {"order": {"customer": "Alice", "total": 50.0}, "item": None}
+        data_by_type = {"order": None, "item": [{"sku": "X1", "qty": 2}]}
+        row = self.processor._format_variant(key_values, data_by_type)
+        assert row["order"] is None
+
+    def test_variant_format_none_optional_many_side(self):
+        key_values = {"order_id": "O1"}
+        data_by_type = {"order": {"customer": "Alice", "total": 50.0}, "item": []}
         row = self.processor._format_variant(key_values, data_by_type)
         assert row["item"] is None
 
 
 class TestProcessorEmit:
-    """Tests for the cross-product emission logic."""
+    """Tests for the emission logic."""
 
     def setup_method(self):
         self.schema = build_struct_schema(KEY_COLS, ALL_SPECS)
@@ -556,7 +676,7 @@ class TestProcessorEmit:
         handle = _MockHandle()
         self.processor.init(handle)
 
-    def test_single_item(self):
+    def test_single_item_emits_one_row(self):
         key_values = {"order_id": "O1"}
         state = {
             "order": [{"customer": "Alice", "total": 10.0}],
@@ -564,18 +684,37 @@ class TestProcessorEmit:
         }
         rows = list(self.processor._emit(key_values, state))
         assert len(rows) == 1
+        assert isinstance(rows[0]["item"], list)
+        assert len(rows[0]["item"]) == 1
 
-    def test_multiple_items_cartesian(self):
+    def test_multiple_items_produces_array_not_cartesian(self):
+        """STRUCT mode: two items → one row with an array of 2, not 2 separate rows."""
         key_values = {"order_id": "O1"}
         state = {
             "order": [{"customer": "Alice", "total": 10.0}],
             "item": [{"sku": "A", "qty": 1}, {"sku": "B", "qty": 2}],
         }
         rows = list(self.processor._emit(key_values, state))
-        assert len(rows) == 2  # 1 order × 2 items
+        assert len(rows) == 1  # single row
+        assert len(rows[0]["item"]) == 2  # array with 2 elements
+        skus = {r["sku"] for r in rows[0]["item"]}
+        assert skus == {"A", "B"}
+
+    def test_flat_mode_multiple_items_still_cartesian(self):
+        """FLAT mode: two items → two separate output rows (Cartesian product)."""
+        schema = build_flat_schema(KEY_COLS, ALL_SPECS)
+        proc = StreamingJoinProcessor(KEY_COLS, ALL_SPECS, schema, OutputMode.FLAT)
+        proc.init(_MockHandle())
+        key_values = {"order_id": "O1"}
+        state = {
+            "order": [{"customer": "Alice", "total": 10.0}],
+            "item": [{"sku": "A", "qty": 1}, {"sku": "B", "qty": 2}],
+        }
+        rows = list(proc._emit(key_values, state))
+        assert len(rows) == 2  # Cartesian: 1 order × 2 items
 
     def test_optional_type_none_slot(self):
-        """Optional type with no state contributes a None slot, not 0 rows."""
+        """Optional max_count=1 type with no state → null struct in output."""
         opt_order = InputSpec("order", ORDER_SCHEMA, min_count=0, max_count=1)
         schema = build_struct_schema(KEY_COLS, [opt_order, ITEM_SPEC])
         proc = StreamingJoinProcessor(
@@ -591,6 +730,23 @@ class TestProcessorEmit:
         rows = list(proc._emit(key_values, state))
         assert len(rows) == 1
         assert rows[0]["order"] is None  # order struct is None
+
+    def test_optional_many_side_none_slot(self):
+        """Optional max_count=None type with no records → null array in output."""
+        opt_item = InputSpec("item", ITEM_SCHEMA, min_count=0, max_count=None)
+        schema = build_struct_schema(KEY_COLS, [ORDER_SPEC, opt_item])
+        proc = StreamingJoinProcessor(
+            KEY_COLS, [ORDER_SPEC, opt_item], schema, OutputMode.STRUCT
+        )
+        proc.init(_MockHandle())
+        key_values = {"order_id": "O1"}
+        state = {
+            "order": [{"customer": "Alice", "total": 10.0}],
+            "item": [],  # optional many-side, no records
+        }
+        rows = list(proc._emit(key_values, state))
+        assert len(rows) == 1
+        assert rows[0]["item"] is None
 
 
 class TestProcessorHandleInputRows:
@@ -703,13 +859,14 @@ class TestProcessorHandleInputRows:
         results = list(
             proc.handleInputRows(key, iter([_item_row("B", 2)]), timer)
         )
-        # Expect 2 items × 1 order = 2 rows
-        assert len(results) == 2
-        # Both rows should have the LATEST order (Bob, 99.0)
-        for r in results:
-            order_struct = r["order"]
-            assert order_struct["customer"] == "Bob"
-            assert order_struct["total"] == 99.0
+        # In STRUCT mode: one row with an array of 2 items
+        assert len(results) == 1
+        order_struct = results[0]["order"]
+        assert order_struct["customer"] == "Bob"
+        assert order_struct["total"] == 99.0
+        item_array = results[0]["item"]
+        assert isinstance(item_array, list)
+        assert len(item_array) == 2
 
     def test_max_count_none_accumulates(self):
         proc = self._make_processor()
@@ -744,8 +901,11 @@ class TestProcessorHandleInputRows:
         list(proc.handleInputRows(key, iter([_item("A")]), timer))
         # Second item appended to list state
         results = list(proc.handleInputRows(key, iter([_item("B")]), timer))
-        # 2 items × 1 order = 2 rows
-        assert len(results) == 2
+        # In STRUCT mode: one row with an array of 2 items
+        assert len(results) == 1
+        item_array = results[0]["item"]
+        assert isinstance(item_array, list)
+        assert len(item_array) == 2
 
     def test_unknown_stream_type_ignored(self):
         proc = self._make_processor()
@@ -765,6 +925,293 @@ class TestProcessorHandleInputRows:
             proc.handleInputRows(key, iter([unknown_row]), timer)
         )
         assert results == []
+
+
+# ---------------------------------------------------------------------------
+# 3b. Deduplication processor tests (mocked state)
+# ---------------------------------------------------------------------------
+
+
+class TestProcessorDeduplication:
+    """Tests for order_cols / comparator deduplication in max_count=1 and
+    sub_key_cols deduplication in max_count=None."""
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _make_timer():
+        tv = MagicMock()
+        tv.getCurrentProcessingTimeInMs.return_value = 0
+        tv.getCurrentWatermarkInMs.return_value = 0
+        return tv
+
+    @staticmethod
+    def _item_row(order_id, item_id, version, qty):
+        return Row(
+            **{
+                "_stream_type": "item",
+                "order_id": order_id,
+                "item_id": item_id,
+                "version": version,
+                "qty": qty,
+                "customer": None,
+                "total": None,
+            }
+        )
+
+    @staticmethod
+    def _order_row(order_id, version, total):
+        return Row(
+            **{
+                "_stream_type": "order",
+                "order_id": order_id,
+                "customer": "Alice",
+                "total": total,
+                "version": version,
+                "item_id": None,
+                "qty": None,
+            }
+        )
+
+    # ------------------------------------------------------------------
+    # max_count=1 with order_cols
+    # ------------------------------------------------------------------
+
+    def test_order_cols_rejects_older_update(self):
+        """A record with a lower version should NOT replace the stored record."""
+        order_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("version",  T.IntegerType()),
+            T.StructField("total",    T.DoubleType()),
+        ])
+        item_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("sku",      T.StringType()),
+        ])
+        specs = [
+            InputSpec("order", order_schema, min_count=1, max_count=1,
+                      order_cols=["version"]),
+            InputSpec("item",  item_schema,  min_count=1, max_count=None),
+        ]
+        schema = build_struct_schema(["order_id"], specs)
+        proc = StreamingJoinProcessor(["order_id"], specs, schema, OutputMode.STRUCT)
+        proc.init(_MockHandle())
+        key = Row(order_id="O1")
+        timer = self._make_timer()
+
+        # Send version=10 order
+        list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "order", "order_id": "O1", "version": 10,
+                   "total": 100.0, "sku": None})
+        ]), timer))
+        # Send an item so we get output next time
+        list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "item", "order_id": "O1", "version": None,
+                   "total": None, "sku": "A"})
+        ]), timer))
+
+        # Now send version=5 (older) - should NOT replace the v10 record
+        results = list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "order", "order_id": "O1", "version": 5,
+                   "total": 50.0, "sku": None})
+        ]), timer))
+        assert len(results) == 1
+        assert results[0]["order"]["total"] == 100.0  # v10 retained
+
+    def test_order_cols_accepts_newer_update(self):
+        """A record with a higher version SHOULD replace the stored record."""
+        order_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("version",  T.IntegerType()),
+            T.StructField("total",    T.DoubleType()),
+        ])
+        item_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("sku",      T.StringType()),
+        ])
+        specs = [
+            InputSpec("order", order_schema, min_count=1, max_count=1,
+                      order_cols=["version"]),
+            InputSpec("item",  item_schema,  min_count=1, max_count=None),
+        ]
+        schema = build_struct_schema(["order_id"], specs)
+        proc = StreamingJoinProcessor(["order_id"], specs, schema, OutputMode.STRUCT)
+        proc.init(_MockHandle())
+        key = Row(order_id="O1")
+        timer = self._make_timer()
+
+        list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "order", "order_id": "O1", "version": 5,
+                   "total": 50.0, "sku": None})
+        ]), timer))
+        list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "item", "order_id": "O1", "version": None,
+                   "total": None, "sku": "A"})
+        ]), timer))
+
+        results = list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "order", "order_id": "O1", "version": 10,
+                   "total": 99.0, "sku": None})
+        ]), timer))
+        assert len(results) == 1
+        assert results[0]["order"]["total"] == 99.0  # v10 accepted
+
+    # ------------------------------------------------------------------
+    # max_count=None with sub_key_cols
+    # ------------------------------------------------------------------
+
+    def _make_item_processor_with_subkeys(self):
+        order_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("customer", T.StringType()),
+        ])
+        item_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("item_id",  T.StringType()),
+            T.StructField("version",  T.IntegerType()),
+            T.StructField("qty",      T.IntegerType()),
+        ])
+        specs = [
+            InputSpec("order", order_schema, min_count=1, max_count=1),
+            InputSpec("item",  item_schema,  min_count=1, max_count=None,
+                      sub_key_cols=["item_id"], order_cols=["version"]),
+        ]
+        schema = build_struct_schema(["order_id"], specs)
+        proc = StreamingJoinProcessor(["order_id"], specs, schema, OutputMode.STRUCT)
+        proc.init(_MockHandle())
+        return proc
+
+    def test_sub_key_dedup_keeps_one_per_sub_key(self):
+        proc = self._make_item_processor_with_subkeys()
+        key = Row(order_id="O1")
+        timer = self._make_timer()
+
+        # Send order
+        list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "order", "order_id": "O1", "customer": "Alice",
+                   "item_id": None, "version": None, "qty": None})
+        ]), timer))
+
+        # Send two different items (different item_ids)
+        list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "item", "order_id": "O1", "customer": None,
+                   "item_id": "I1", "version": 1, "qty": 2}),
+            Row(**{"_stream_type": "item", "order_id": "O1", "customer": None,
+                   "item_id": "I2", "version": 1, "qty": 3}),
+        ]), timer))
+
+        results = list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "order", "order_id": "O1", "customer": "Alice",
+                   "item_id": None, "version": None, "qty": None})
+        ]), timer))
+
+        assert len(results) == 1
+        item_array = results[0]["item"]
+        assert len(item_array) == 2  # one per item_id
+
+    def test_sub_key_dedup_rejects_older_version(self):
+        """An older version of an existing sub-key should not replace the stored one."""
+        proc = self._make_item_processor_with_subkeys()
+        key = Row(order_id="O1")
+        timer = self._make_timer()
+
+        list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "order", "order_id": "O1", "customer": "Alice",
+                   "item_id": None, "version": None, "qty": None})
+        ]), timer))
+
+        # Send I1 version=5 (qty=5)
+        list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "item", "order_id": "O1", "customer": None,
+                   "item_id": "I1", "version": 5, "qty": 5})
+        ]), timer))
+
+        # Send I1 version=3 (older, qty=99) - should be rejected
+        results = list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "item", "order_id": "O1", "customer": None,
+                   "item_id": "I1", "version": 3, "qty": 99})
+        ]), timer))
+
+        assert len(results) == 1
+        item_array = results[0]["item"]
+        assert len(item_array) == 1
+        assert item_array[0]["qty"] == 5  # v5 retained, not v3
+
+    def test_sub_key_dedup_accepts_newer_version(self):
+        """A newer version of an existing sub-key should replace the stored one."""
+        proc = self._make_item_processor_with_subkeys()
+        key = Row(order_id="O1")
+        timer = self._make_timer()
+
+        list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "order", "order_id": "O1", "customer": "Alice",
+                   "item_id": None, "version": None, "qty": None})
+        ]), timer))
+
+        # Send I1 version=3 (qty=3)
+        list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "item", "order_id": "O1", "customer": None,
+                   "item_id": "I1", "version": 3, "qty": 3})
+        ]), timer))
+
+        # Send I1 version=7 (newer, qty=7) - should replace
+        results = list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "item", "order_id": "O1", "customer": None,
+                   "item_id": "I1", "version": 7, "qty": 7})
+        ]), timer))
+
+        assert len(results) == 1
+        item_array = results[0]["item"]
+        assert len(item_array) == 1
+        assert item_array[0]["qty"] == 7  # v7 accepted
+
+    def test_sub_key_dedup_composite_sub_key(self):
+        """Sub-key can be composite (multiple columns)."""
+        order_schema = T.StructType([T.StructField("order_id", T.StringType())])
+        item_schema = T.StructType([
+            T.StructField("order_id",   T.StringType()),
+            T.StructField("warehouse",  T.StringType()),
+            T.StructField("item_id",    T.StringType()),
+            T.StructField("version",    T.IntegerType()),
+            T.StructField("qty",        T.IntegerType()),
+        ])
+        specs = [
+            InputSpec("order", order_schema, min_count=1, max_count=1),
+            InputSpec("item",  item_schema,  min_count=1, max_count=None,
+                      sub_key_cols=["warehouse", "item_id"],
+                      order_cols=["version"]),
+        ]
+        schema = build_struct_schema(["order_id"], specs)
+        proc = StreamingJoinProcessor(["order_id"], specs, schema, OutputMode.STRUCT)
+        proc.init(_MockHandle())
+        key = Row(order_id="O1")
+        timer = self._make_timer()
+
+        list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "order", "order_id": "O1",
+                   "warehouse": None, "item_id": None, "version": None, "qty": None})
+        ]), timer))
+
+        results = list(proc.handleInputRows(key, iter([
+            Row(**{"_stream_type": "item", "order_id": "O1",
+                   "warehouse": "WH1", "item_id": "I1", "version": 1, "qty": 10}),
+            Row(**{"_stream_type": "item", "order_id": "O1",
+                   "warehouse": "WH2", "item_id": "I1", "version": 1, "qty": 20}),
+            # Same warehouse+item_id, newer version
+            Row(**{"_stream_type": "item", "order_id": "O1",
+                   "warehouse": "WH1", "item_id": "I1", "version": 2, "qty": 15}),
+        ]), timer))
+
+        assert len(results) == 1
+        item_array = results[0]["item"]
+        # WH1+I1 should be v2 (qty=15), WH2+I1 should be v1 (qty=20)
+        assert len(item_array) == 2
+        wh1 = next(r for r in item_array if r["warehouse"] == "WH1")
+        assert wh1["qty"] == 15
+        wh2 = next(r for r in item_array if r["warehouse"] == "WH2")
+        assert wh2["qty"] == 20
 
 
 # ---------------------------------------------------------------------------
@@ -973,13 +1420,16 @@ class TestStreamingIntegration:
             output_schema,
             OutputMode.STRUCT,
         )
-        assert len(collected) == 3
+        # STRUCT mode: one row per order_id; item is an array column
+        assert len(collected) == 2
         order_ids = {r["order_id"] for r in collected}
         assert order_ids == {"O1", "O2"}
-        o1_rows = [r for r in collected if r["order_id"] == "O1"]
-        assert len(o1_rows) == 2
-        for r in o1_rows:
-            assert r["order"]["customer"] == "Alice"
+        o1 = next(r for r in collected if r["order_id"] == "O1")
+        assert o1["order"]["customer"] == "Alice"
+        assert isinstance(o1["item"], list)
+        assert len(o1["item"]) == 2
+        o2 = next(r for r in collected if r["order_id"] == "O2")
+        assert len(o2["item"]) == 1
 
     def test_flat_mode_basic_join(self, spark, tmp_path):
         """Two streams joined in FLAT mode."""
@@ -1127,7 +1577,10 @@ class TestStreamingIntegration:
             query.stop()
 
         collected = spark.sql(f"SELECT * FROM {query_name}").collect()
-        assert len(collected) == 2
+        # STRUCT mode: one row per order_id; item is an array of 2 elements
+        assert len(collected) == 1
+        assert isinstance(collected[0]["item"], list)
+        assert len(collected[0]["item"]) == 2
 
     def test_transform_applied_before_join(self, spark, tmp_path):
         """Input transform is applied before tagging/unioning."""
@@ -1190,6 +1643,53 @@ class TestStreamingIntegration:
         )
         assert len(collected) == 1
         assert collected[0]["order"]["total"] == 75.0
+
+    def test_struct_mode_sub_key_dedup(self, spark, tmp_path):
+        """sub_key_cols deduplication: only the latest version per item_id is kept."""
+        order_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("customer", T.StringType()),
+        ])
+        item_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("item_id",  T.StringType()),
+            T.StructField("version",  T.IntegerType()),
+            T.StructField("qty",      T.IntegerType()),
+        ])
+        specs = [
+            InputSpec("order", order_schema, min_count=1, max_count=1),
+            InputSpec("item",  item_schema,  min_count=1, max_count=None,
+                      sub_key_cols=["item_id"], order_cols=["version"]),
+        ]
+        output_schema = build_struct_schema(["order_id"], specs)
+
+        orders_df = spark.createDataFrame([("O1", "Alice")], order_schema)
+        # Two versions of I1 (v2 is newer), one version of I2
+        items_df = spark.createDataFrame(
+            [
+                ("O1", "I1", 1, 10),
+                ("O1", "I1", 2, 20),  # latest version of I1
+                ("O1", "I2", 1, 5),
+            ],
+            item_schema,
+        )
+        collected = self._run_streaming_join(
+            spark,
+            tmp_path,
+            specs,
+            ["order_id"],
+            [tag_stream(orders_df, "order"), tag_stream(items_df, "item")],
+            output_schema,
+            OutputMode.STRUCT,
+        )
+        assert len(collected) == 1
+        item_array = collected[0]["item"]
+        # Two distinct item_ids (I1 and I2)
+        assert len(item_array) == 2
+        i1 = next(r for r in item_array if r["item_id"] == "I1")
+        assert i1["qty"] == 20  # latest version (v2) retained
+        i2 = next(r for r in item_array if r["item_id"] == "I2")
+        assert i2["qty"] == 5
 
 
 # ---------------------------------------------------------------------------

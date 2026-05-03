@@ -11,6 +11,9 @@ Classes
     OutputMode          – how the joined record is laid out
     StreamingJoinProcessor – core :class:`StatefulProcessor` subclass
 
+Comparator helpers
+    make_sequence_comparator – build a major-to-minor column comparator
+
 Schema helpers
     build_flat_schema   – schema for OutputMode.FLAT
     build_struct_schema – schema for OutputMode.STRUCT
@@ -94,6 +97,75 @@ class OutputMode(str, Enum):
 
 
 # ---------------------------------------------------------------------------
+# Public comparator helpers
+# ---------------------------------------------------------------------------
+
+
+def make_sequence_comparator(
+    cols: List[str],
+    include_equal: bool = False,
+) -> Callable[[Dict[str, Any], Dict[str, Any]], bool]:
+    """Return a comparator ``(a, b) -> bool`` that evaluates columns in
+    major-to-minor order, returning ``True`` when *a* should be considered
+    "newer than" *b*.
+
+    Columns are compared left-to-right (major to minor).  For each column
+    position the comparison short-circuits as soon as a definitive ordering
+    is found:
+
+    * ``a[col] > b[col]`` → return ``True``
+    * ``a[col] < b[col]`` → return ``False``
+    * equal → move to the next column
+
+    ``None`` values compare as less-than any non-``None`` value.
+
+    Parameters
+    ----------
+    cols:
+        Column names ordered from most-significant (major) to
+        least-significant (minor).
+    include_equal:
+        When ``True``, returns ``True`` when all listed columns are equal
+        (i.e. "same-or-newer").  Useful for eventual-consistency scenarios
+        where re-applying an identical record is acceptable.
+
+    Returns
+    -------
+    callable ``(a: dict, b: dict) -> bool``
+
+    Examples
+    --------
+    >>> is_newer = make_sequence_comparator(["year", "month", "day"])
+    >>> is_newer({"year": 2024, "month": 3, "day": 5},
+    ...          {"year": 2024, "month": 2, "day": 28})
+    True
+    >>> is_newer({"year": 2023, "month": 12, "day": 31},
+    ...          {"year": 2024, "month": 1, "day": 1})
+    False
+    """
+
+    def _compare(
+        a: Dict[str, Any], b: Dict[str, Any]
+    ) -> bool:
+        for col in cols:
+            a_val = a.get(col)
+            b_val = b.get(col)
+            if a_val is None and b_val is None:
+                continue
+            if a_val is None:
+                return False  # b is greater
+            if b_val is None:
+                return True   # a is greater
+            if a_val > b_val:
+                return True
+            if a_val < b_val:
+                return False
+        return include_equal  # all columns equal
+
+    return _compare
+
+
+# ---------------------------------------------------------------------------
 # Configuration dataclass
 # ---------------------------------------------------------------------------
 
@@ -117,11 +189,38 @@ class InputSpec:
     max_count:
         Maximum records retained per key.
         ``1`` keeps only the latest record (``ValueState`` semantics).
-        ``None`` retains an unbounded list (``ListState`` semantics).
+        ``None`` retains one deduplicated record per sub-key combination
+        (when ``sub_key_cols`` is set) or an unbounded list (``ListState``
+        semantics) when ``sub_key_cols`` is not set.
+        In :attr:`OutputMode.STRUCT` and :attr:`OutputMode.VARIANT`, a
+        ``max_count=None`` spec produces an **array** column rather than a
+        scalar struct.
     transform:
         Optional callable ``(DataFrame) -> DataFrame`` applied to the raw
         input DataFrame *before* it is tagged and merged into the unified
         stream.  Useful for renaming columns or adding derived fields.
+    sub_key_cols:
+        Columns within the data (non-group-key) that form a secondary key for
+        deduplication.  Requires ``max_count=None``.  When set, the processor
+        keeps exactly one record per unique sub-key value combination (the
+        "latest" record, as determined by ``comparator``).  Without
+        ``sub_key_cols``, all records are appended to the list without
+        deduplication.
+    order_cols:
+        Columns used to determine which record is "newer" when deduplicating.
+        If provided without an explicit ``comparator``, a default
+        major-to-minor :func:`make_sequence_comparator` is built
+        automatically.  For ``max_count=1`` this determines whether an
+        incoming record should replace the stored one; for ``max_count=None``
+        (with ``sub_key_cols``) it determines whether an incoming record
+        replaces the stored record for a given sub-key.
+    comparator:
+        Callable ``(new: dict, stored: dict) -> bool`` returning ``True``
+        when *new* should replace *stored*.  If ``None`` and ``order_cols``
+        is provided, a comparator is built automatically via
+        :func:`make_sequence_comparator`.  If both are ``None``, no
+        deduplication is applied: for ``max_count=1`` the last-seen record
+        wins; for ``max_count=None`` records are simply accumulated.
     """
 
     name: str
@@ -129,6 +228,9 @@ class InputSpec:
     min_count: int = 0
     max_count: Optional[int] = 1
     transform: Optional[Callable[[DataFrame], DataFrame]] = None
+    sub_key_cols: Optional[List[str]] = None
+    order_cols: Optional[List[str]] = None
+    comparator: Optional[Callable[[Dict[str, Any], Dict[str, Any]], bool]] = None
 
     def __post_init__(self) -> None:
         if self.min_count not in (0, 1):
@@ -139,6 +241,12 @@ class InputSpec:
             raise ValueError(
                 f"InputSpec.max_count must be None or >= 1, got {self.max_count!r}"
             )
+        if self.sub_key_cols is not None and self.max_count is not None:
+            raise ValueError(
+                "InputSpec.sub_key_cols requires max_count=None"
+            )
+        if self.order_cols is not None and self.comparator is None:
+            self.comparator = make_sequence_comparator(self.order_cols)
 
 
 # ---------------------------------------------------------------------------
@@ -249,8 +357,15 @@ def build_flat_schema(key_cols: List[str], specs: List[InputSpec]) -> T.StructTy
 def build_struct_schema(key_cols: List[str], specs: List[InputSpec]) -> T.StructType:
     """Build the output schema for :attr:`OutputMode.STRUCT`.
 
-    The output contains the key columns plus one nullable
-    :class:`~pyspark.sql.types.StructType` column per input type.
+    The output contains the key columns plus one nullable column per input
+    type:
+
+    * ``max_count=1`` specs produce a nullable
+      :class:`~pyspark.sql.types.StructType` column.
+    * ``max_count=None`` specs produce a nullable
+      :class:`~pyspark.sql.types.ArrayType` of
+      :class:`~pyspark.sql.types.StructType` column (one element per
+      retained record).
 
     Parameters
     ----------
@@ -264,10 +379,14 @@ def build_struct_schema(key_cols: List[str], specs: List[InputSpec]) -> T.Struct
     :class:`~pyspark.sql.types.StructType`
     """
     key_fields_list = _key_fields(key_cols, specs)
-    data_struct_fields = [
-        T.StructField(spec.name, _data_fields(spec, key_cols), nullable=True)
-        for spec in specs
-    ]
+    data_struct_fields: List[T.StructField] = []
+    for spec in specs:
+        element_type = _data_fields(spec, key_cols)
+        if spec.max_count is None:
+            col_type: T.DataType = T.ArrayType(element_type, containsNull=False)
+        else:
+            col_type = element_type
+        data_struct_fields.append(T.StructField(spec.name, col_type, nullable=True))
     return T.StructType(key_fields_list + data_struct_fields)
 
 
@@ -332,13 +451,28 @@ class StreamingJoinProcessor(StatefulProcessor):
     Each time a batch of rows arrives for a key:
 
     1. Incoming rows are grouped by ``_stream_type``.
-    2. State is updated (latest-only for ``max_count=1``; appended for
-       ``max_count=None``).
+    2. State is updated with optional deduplication:
+
+       * ``max_count=1``: replaces the stored record.  If a ``comparator`` is
+         configured the replacement only happens when the incoming record is
+         considered "newer".
+       * ``max_count=None`` with ``sub_key_cols``: maintains one record per
+         sub-key combination.  Incoming records replace the stored record for
+         their sub-key when the ``comparator`` judges them to be newer (or
+         unconditionally when no comparator is set).
+       * ``max_count=None`` without ``sub_key_cols``: appends all incoming
+         records to the list (no deduplication).
+
     3. If every input type with ``min_count=1`` has at least one record in
        state, the current join state is emitted.
-    4. The emitted set is the *Cartesian product* of all per-type record
-       lists.  Optional types (``min_count=0``) with no records contribute a
-       single ``null`` slot so they do not suppress output.
+    4. Output format:
+
+       * :attr:`OutputMode.FLAT`: one output row per Cartesian-product
+         combination of all per-type record lists.
+       * :attr:`OutputMode.STRUCT` / :attr:`OutputMode.VARIANT`: **one**
+         output row per key.  ``max_count=1`` specs produce a scalar struct /
+         variant; ``max_count=None`` specs produce an **array** of structs /
+         variants.
 
     Parameters
     ----------
@@ -419,8 +553,13 @@ class StreamingJoinProcessor(StatefulProcessor):
         for stream_type, data_tuples in new_rows_by_type.items():
             spec = self._specs[stream_type]
             state = self._states[stream_type]
+            data_schema = self._data_schemas[stream_type]
             if spec.max_count == 1:
-                state.update(data_tuples[-1])  # keep only the latest
+                self._update_value_state(spec, state, data_schema, data_tuples)
+            elif spec.sub_key_cols:
+                self._update_list_state_with_dedup(
+                    spec, state, data_schema, data_tuples
+                )
             else:
                 state.appendList(data_tuples)
 
@@ -431,7 +570,7 @@ class StreamingJoinProcessor(StatefulProcessor):
         if not self._required_satisfied(current_state):
             return
 
-        # ── 5. Emit joined rows (Cartesian product) ───────────────────────
+        # ── 5. Emit joined rows ───────────────────────────────────────────
         key_values = self._parse_key(key)
         yield from self._emit(key_values, current_state)
 
@@ -441,6 +580,81 @@ class StreamingJoinProcessor(StatefulProcessor):
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
+
+    def _update_value_state(
+        self,
+        spec: InputSpec,
+        state: Any,
+        data_schema: T.StructType,
+        data_tuples: List[tuple],
+    ) -> None:
+        """Update a ``max_count=1`` state variable, respecting the comparator."""
+        comparator = spec.comparator
+        if comparator is None:
+            # No ordering: keep the last-seen record in the batch
+            state.update(data_tuples[-1])
+            return
+
+        # Pick the "best" record among the incoming batch first
+        best_tuple = data_tuples[0]
+        best_record = _tuple_to_dict(best_tuple, data_schema)
+        for data_tuple in data_tuples[1:]:
+            candidate = _tuple_to_dict(data_tuple, data_schema)
+            if comparator(candidate, best_record):
+                best_tuple = data_tuple
+                best_record = candidate
+
+        # Compare the best incoming record against the stored one
+        if state.exists():
+            current_tup = state.get()
+            if current_tup is not None:
+                current_record = _tuple_to_dict(current_tup, data_schema)
+                if comparator(best_record, current_record):
+                    state.update(best_tuple)
+                return
+        state.update(best_tuple)
+
+    def _update_list_state_with_dedup(
+        self,
+        spec: InputSpec,
+        state: Any,
+        data_schema: T.StructType,
+        data_tuples: List[tuple],
+    ) -> None:
+        """Update a ``max_count=None`` state variable with sub-key deduplication.
+
+        Maintains one record per unique ``sub_key_cols`` combination,
+        replacing the stored record when the incoming one is judged newer by
+        the configured ``comparator`` (or unconditionally when no comparator
+        is set).
+        """
+        sub_key_cols = spec.sub_key_cols  # guaranteed non-None by caller
+        comparator = spec.comparator
+
+        # Build a lookup table: sub_key → stored tuple
+        existing: Dict[tuple, tuple] = {}
+        if state.exists():
+            for tup in state.get():
+                rec = _tuple_to_dict(tup, data_schema)
+                sub_key = tuple(rec.get(k) for k in sub_key_cols)
+                existing[sub_key] = tup
+
+        # Process each incoming record
+        for data_tuple in data_tuples:
+            new_record = _tuple_to_dict(data_tuple, data_schema)
+            sub_key = tuple(new_record.get(k) for k in sub_key_cols)
+            if sub_key in existing:
+                if comparator is None:
+                    # No ordering: always overwrite
+                    existing[sub_key] = data_tuple
+                else:
+                    stored_record = _tuple_to_dict(existing[sub_key], data_schema)
+                    if comparator(new_record, stored_record):
+                        existing[sub_key] = data_tuple
+            else:
+                existing[sub_key] = data_tuple
+
+        state.put(list(existing.values()))
 
     def _collect_current_state(
         self,
@@ -486,34 +700,43 @@ class StreamingJoinProcessor(StatefulProcessor):
         key_values: Dict[str, Any],
         current_state: Dict[str, List[Dict[str, Any]]],
     ) -> Iterator[Row]:
-        """Yield formatted output rows (Cartesian product of all per-type records)."""
-        # For optional types with no data, contribute a single None slot so
-        # they don't suppress output.
-        type_record_lists: List[List[Optional[Dict[str, Any]]]] = []
-        for spec in self._spec_list:
-            records: List[Optional[Dict[str, Any]]] = (
-                current_state.get(spec.name) or [None]
-            )
-            type_record_lists.append(records)
+        """Yield formatted output rows.
 
-        names = [spec.name for spec in self._spec_list]
-        for combo in _cartesian(*type_record_lists):
-            data_by_type: Dict[str, Optional[Dict[str, Any]]] = dict(
-                zip(names, combo)
-            )
-            yield self._format_row(key_values, data_by_type)
-
-    def _format_row(
-        self,
-        key_values: Dict[str, Any],
-        data_by_type: Dict[str, Optional[Dict[str, Any]]],
-    ) -> Row:
-        """Dispatch to the appropriate formatter for the configured output mode."""
+        * :attr:`OutputMode.FLAT` – Cartesian product of all per-type record
+          lists (one row per combination).
+        * :attr:`OutputMode.STRUCT` / :attr:`OutputMode.VARIANT` – a single
+          output row where ``max_count=None`` specs appear as array columns
+          and ``max_count=1`` specs appear as scalar struct/variant columns.
+        """
         if self._output_mode == OutputMode.FLAT:
-            return self._format_flat(key_values, data_by_type)
-        if self._output_mode == OutputMode.STRUCT:
-            return self._format_struct(key_values, data_by_type)
-        return self._format_variant(key_values, data_by_type)
+            # Cartesian product – one row per per-type combination
+            type_record_lists: List[List[Optional[Dict[str, Any]]]] = []
+            for spec in self._spec_list:
+                records: List[Optional[Dict[str, Any]]] = (
+                    current_state.get(spec.name) or [None]
+                )
+                type_record_lists.append(records)
+            names = [spec.name for spec in self._spec_list]
+            for combo in _cartesian(*type_record_lists):
+                data_by_type: Dict[str, Optional[Dict[str, Any]]] = dict(
+                    zip(names, combo)
+                )
+                yield self._format_flat(key_values, data_by_type)
+        else:
+            # Single output row with arrays for many-side specs
+            data_by_type_array: Dict[str, Any] = {}
+            for spec in self._spec_list:
+                records = current_state.get(spec.name, [])
+                if spec.max_count is None:
+                    data_by_type_array[spec.name] = records  # list of dicts
+                else:
+                    data_by_type_array[spec.name] = (
+                        records[0] if records else None
+                    )
+            if self._output_mode == OutputMode.STRUCT:
+                yield self._format_struct(key_values, data_by_type_array)
+            else:
+                yield self._format_variant(key_values, data_by_type_array)
 
     def _format_flat(
         self,
@@ -533,29 +756,56 @@ class StreamingJoinProcessor(StatefulProcessor):
     def _format_struct(
         self,
         key_values: Dict[str, Any],
-        data_by_type: Dict[str, Optional[Dict[str, Any]]],
+        data_by_type: Dict[str, Any],
     ) -> Row:
+        """Format a single output row in STRUCT mode.
+
+        For ``max_count=1`` specs, *data_by_type[name]* is a single dict or
+        ``None``.  For ``max_count=None`` specs, it is a list of dicts (may
+        be empty).
+        """
         row_dict: Dict[str, Any] = dict(key_values)
         for spec in self._spec_list:
             data = data_by_type.get(spec.name)
-            if data is None:
-                row_dict[spec.name] = None
-            else:
-                data_schema = self._data_schemas[spec.name]
-                row_dict[spec.name] = Row(
-                    **{f.name: data.get(f.name) for f in data_schema.fields}
+            data_schema = self._data_schemas[spec.name]
+            if spec.max_count is None:
+                records: List[Dict[str, Any]] = data or []
+                row_dict[spec.name] = (
+                    [
+                        Row(**{f.name: rec.get(f.name) for f in data_schema.fields})
+                        for rec in records
+                    ]
+                    if records
+                    else None
                 )
+            else:
+                if data is None:
+                    row_dict[spec.name] = None
+                else:
+                    row_dict[spec.name] = Row(
+                        **{f.name: data.get(f.name) for f in data_schema.fields}
+                    )
         return Row(**{f.name: row_dict.get(f.name) for f in self._output_schema.fields})
 
     def _format_variant(
         self,
         key_values: Dict[str, Any],
-        data_by_type: Dict[str, Optional[Dict[str, Any]]],
+        data_by_type: Dict[str, Any],
     ) -> Row:
+        """Format a single output row in VARIANT mode (internal JSON strings).
+
+        For ``max_count=None`` specs the column value is a JSON *array*
+        string; :func:`make_transform_with_state` converts it to a native
+        ``VARIANT`` via :func:`~pyspark.sql.functions.parse_json`.
+        """
         row_dict: Dict[str, Any] = dict(key_values)
         for spec in self._spec_list:
             data = data_by_type.get(spec.name)
-            row_dict[spec.name] = json.dumps(data) if data is not None else None
+            if spec.max_count is None:
+                records = data or []
+                row_dict[spec.name] = json.dumps(records) if records else None
+            else:
+                row_dict[spec.name] = json.dumps(data) if data is not None else None
         return Row(**{f.name: row_dict.get(f.name) for f in self._output_schema.fields})
 
 
@@ -885,6 +1135,7 @@ def stateful_streaming_join(
     ...     specs=specs,
     ...     output_mode=OutputMode.STRUCT,
     ... )
+    >>> # result schema: order_id | order{total} | item ARRAY<struct<sku, qty>>
     """
     tagged: List[DataFrame] = []
     for spec in specs:

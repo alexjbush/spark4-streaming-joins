@@ -17,23 +17,27 @@ A single-file PySpark 4 library for **stateful streaming joins** across multiple
    - [STRUCT (default)](#struct-mode-default)
    - [FLAT](#flat-mode)
    - [VARIANT](#variant-mode-spark-4)
-7. [DataFrame helpers](#dataframe-helpers)
+7. [Deduplication](#deduplication)
+   - [Sequence comparator](#sequence-comparator)
+   - [Deduplicating single-record streams (max\_count=1)](#deduplicating-single-record-streams-max_count1)
+   - [Deduplicating multi-record streams with sub-keys (max\_count=None)](#deduplicating-multi-record-streams-with-sub-keys-max_countnone)
+8. [DataFrame helpers](#dataframe-helpers)
    - [tag\_stream](#tag_stream)
    - [pack\_to\_struct](#pack_to_struct)
    - [pack\_to\_variant](#pack_to_variant)
    - [union\_streams](#union_streams)
-8. [Factory functions](#factory-functions)
+9. [Factory functions](#factory-functions)
    - [make\_transform\_with\_state](#make_transform_with_state)
    - [make\_pack\_to\_struct\_transform](#make_pack_to_struct_transform)
    - [make\_pack\_to\_variant\_transform](#make_pack_to_variant_transform)
-9. [Schema builders](#schema-builders)
-10. [Advanced patterns](#advanced-patterns)
+10. [Schema builders](#schema-builders)
+11. [Advanced patterns](#advanced-patterns)
     - [Per-stream transforms](#per-stream-transforms)
     - [Composite join keys](#composite-join-keys)
     - [Optional streams](#optional-streams)
     - [Building the pipeline manually](#building-the-pipeline-manually)
-11. [Public API reference](#public-api-reference)
-12. [Running the tests](#running-the-tests)
+12. [Public API reference](#public-api-reference)
+13. [Running the tests](#running-the-tests)
 
 ---
 
@@ -43,15 +47,15 @@ A single-file PySpark 4 library for **stateful streaming joins** across multiple
 
 Key concepts:
 
-- **`InputSpec`** — describes one input stream: its schema, how many records to keep per key, and an optional pre-join transformation.
+- **`InputSpec`** — describes one input stream: its schema, cardinality, deduplication rules, and an optional pre-join transformation.
 - **`OutputMode`** — controls the shape of the joined output row (`STRUCT`, `FLAT`, or `VARIANT`).
 - **`stateful_streaming_join`** — the single high-level entry point that wires everything together.
 
 For each grouping key the library:
-1. Stores each incoming record in per-type state (`ValueState` for `max_count=1`; `ListState` for unbounded).
+1. Stores each incoming record in per-type state (`ValueState` for `max_count=1`; `ListState` with optional sub-key deduplication for `max_count=None`).
 2. Waits until every *required* stream type has at least one record in state.
-3. Emits the **Cartesian product** of all per-type records as joined output rows.
-4. *Optional* stream types that have no records yet contribute a `null` slot rather than suppressing output.
+3. Emits **one output row per key** (STRUCT/VARIANT modes) where `max_count=None` specs appear as **array columns** and `max_count=1` specs appear as scalar struct/variant columns.  In FLAT mode the Cartesian product is still used.
+4. *Optional* stream types with no records contribute a `null` rather than suppressing output.
 
 ---
 
@@ -97,7 +101,8 @@ Imagine you have three Kafka topics:
 - **`items`** — multiple line items per order (sku, quantity, price)
 - **`payments`** — one payment event per order (method, status)
 
-You want a single joined stream that emits a complete view of each order the moment all three stream types have contributed at least one record.
+You want a single joined stream that emits a complete view of each order the moment all three stream types have contributed at least one record.  
+In `STRUCT` mode, all items for an order are returned as an **array** in a single output row.
 
 ```python
 from pyspark.sql import functions as F, types as T
@@ -137,7 +142,7 @@ specs = [
         name="item",
         schema=item_schema,
         min_count=1,             # required: at least one item must arrive
-        max_count=None,          # keep ALL items (unbounded list)
+        max_count=None,          # keep ALL items; output column is an array
     ),
     InputSpec(
         name="payment",
@@ -173,7 +178,7 @@ result = stateful_streaming_join(
     },
     key_cols=["order_id"],
     specs=specs,
-    output_mode=OutputMode.STRUCT,   # → order_id, order{…}, item{…}, payment{…}
+    output_mode=OutputMode.STRUCT,
 )
 
 # ── 5. Write the output ───────────────────────────────────────────────────────
@@ -191,11 +196,12 @@ result.writeStream \
 root
  |-- order_id: string (not null)
  |-- order:    struct<customer: string, total: double>
- |-- item:     struct<sku: string, qty: int, price: double>
+ |-- item:     array<struct<sku: string, qty: int, price: double>>
  |-- payment:  struct<method: string, status: string>
 ```
 
-Because `item` has `max_count=None`, each order emits **one output row per item** (the Cartesian product of the 1 order × N items × 1 payment). Set `max_count=1` on the item spec if you only need the latest item.
+Because `item` has `max_count=None`, **one output row is emitted per key** and the `item` column contains an array of all accumulated item records.  
+`order` and `payment` (both `max_count=1`) are scalar struct columns.
 
 ---
 
@@ -206,11 +212,14 @@ Because `item` has `max_count=None`, each order emits **one output row per item*
 ```python
 @dataclass
 class InputSpec:
-    name:      str
-    schema:    StructType
-    min_count: int                                        = 0
-    max_count: Optional[int]                              = 1
-    transform: Optional[Callable[[DataFrame], DataFrame]] = None
+    name:         str
+    schema:       StructType
+    min_count:    int                                              = 0
+    max_count:    Optional[int]                                    = 1
+    transform:    Optional[Callable[[DataFrame], DataFrame]]      = None
+    sub_key_cols: Optional[List[str]]                             = None
+    order_cols:   Optional[List[str]]                             = None
+    comparator:   Optional[Callable[[dict, dict], bool]]          = None
 ```
 
 | Field | Type | Default | Description |
@@ -218,8 +227,11 @@ class InputSpec:
 | `name` | `str` | — | **Required.** Unique identifier for this stream. Used as the key in the `streams` dict, as the `_stream_type` tag value, and as the nested column name in `STRUCT`/`VARIANT` output. |
 | `schema` | `StructType` | — | **Required.** Full Spark schema of the stream, **including** the join key column(s). |
 | `min_count` | `int` | `0` | `0` = optional (emits `null` if no record exists yet). `1` = required (output is suppressed until at least one record arrives). |
-| `max_count` | `int \| None` | `1` | `1` = keep only the latest record per key (uses `ValueState`). `None` = keep all records (uses `ListState`). |
-| `transform` | `callable` | `None` | Optional `(DataFrame) → DataFrame` applied to the raw input **before** tagging/unioning. Use it to rename columns, cast types, compute derived fields, or drop PII. The `schema` must reflect the shape of the DataFrame **after** the transform. |
+| `max_count` | `int \| None` | `1` | `1` = keep only the latest record per key (`ValueState`). `None` = keep records per key, deduplicated by `sub_key_cols` when set (`ListState`). In STRUCT/VARIANT output, `max_count=None` columns become **arrays**. |
+| `transform` | `callable` | `None` | Optional `(DataFrame) → DataFrame` applied to the raw input **before** tagging/unioning. The `schema` must reflect the shape of the DataFrame **after** the transform. |
+| `sub_key_cols` | `list[str] \| None` | `None` | Sub-key columns for deduplication within a `max_count=None` stream. One record is kept per unique sub-key combination. Requires `max_count=None`. |
+| `order_cols` | `list[str] \| None` | `None` | Column(s) that determine the "newest" record. When provided, a default major-to-minor `make_sequence_comparator` is built automatically. Used for both `max_count=1` (decide whether to replace stored record) and `max_count=None` with `sub_key_cols` (decide whether to replace a stored sub-key record). |
+| `comparator` | `callable \| None` | `None` | `(new: dict, stored: dict) → bool`. Returns `True` when the incoming record should replace the stored one. If `None` and `order_cols` is set, built automatically. If both are `None`, no deduplication ordering is applied. |
 
 #### `min_count` — required vs optional streams
 
@@ -232,14 +244,15 @@ InputSpec("order", order_schema, min_count=1)
 InputSpec("metadata", metadata_schema, min_count=0)
 ```
 
-#### `max_count` — one-to-one vs one-to-many
+#### `max_count` — scalar vs array output
 
 ```python
-# One-to-one: keep only the latest record (e.g. latest payment status)
+# Scalar (max_count=1): output column is struct<…>
+# Keeps only the latest record for each key
 InputSpec("payment", payment_schema, max_count=1)
 
-# One-to-many: keep every record (e.g. all line items on an order)
-# Each item produces a separate output row (Cartesian product with other streams)
+# Array (max_count=None): output column is array<struct<…>>
+# Keeps all records; use sub_key_cols + order_cols for deduplication
 InputSpec("item", item_schema, max_count=None)
 ```
 
@@ -269,9 +282,9 @@ InputSpec("item", enriched_item_schema, min_count=1, max_count=None, transform=e
 
 | Mode | Value | Output shape |
 |------|-------|-------------|
-| `OutputMode.STRUCT` | `"struct"` | Key columns + one nullable `struct` column per input type, named after the stream. |
-| `OutputMode.FLAT` | `"flat"` | All fields merged into a single flat row. Field-name collisions are resolved by prefixing with the stream name: `{stream}_{field}`. |
-| `OutputMode.VARIANT` | `"variant"` | Key columns + one native Spark 4 `VARIANT` column per input type. |
+| `OutputMode.STRUCT` | `"struct"` | Key columns + one nullable column per input type. `max_count=1` → `struct<…>`. `max_count=None` → `array<struct<…>>`. |
+| `OutputMode.FLAT` | `"flat"` | All fields merged into a single flat row; Cartesian product for `max_count=None` streams. Field-name collisions are resolved by prefixing with the stream name: `{stream}_{field}`. |
+| `OutputMode.VARIANT` | `"variant"` | Key columns + one native Spark 4 `VARIANT` column per input type. `max_count=None` stores a JSON array. |
 
 ---
 
@@ -279,7 +292,7 @@ InputSpec("item", enriched_item_schema, min_count=1, max_count=None, transform=e
 
 ### STRUCT mode (default)
 
-Each stream's fields are kept in their own nested struct column.
+Each `max_count=1` stream produces a scalar struct column; each `max_count=None` stream produces an **array** column.
 
 ```python
 result = stateful_streaming_join(
@@ -288,42 +301,46 @@ result = stateful_streaming_join(
     specs=specs,
     output_mode=OutputMode.STRUCT,
 )
-# Schema: order_id | order{customer, total} | item{sku, qty, price}
+# Schema: order_id | order{customer, total} | item ARRAY<struct<sku, qty, price>>
+# One output row per key; item contains all accumulated item records
 ```
 
-Downstream queries are clear and collision-free:
+Querying the array column:
 
 ```python
 result.select(
     "order_id",
     "order.customer",
-    "item.sku",
-    (F.col("item.qty") * F.col("item.price")).alias("line_total"),
-)
+    F.explode("item").alias("i"),
+).select("order_id", "customer", "i.sku", "i.qty")
 ```
 
 ---
 
 ### FLAT mode
 
-All fields are merged into a single wide row. Field-name collisions are prefixed automatically.
+All fields are merged into a single wide row. `max_count=None` streams still produce the Cartesian product (one flat row per item record).
 
 ```python
 result = stateful_streaming_join(
     streams={"order": orders_df, "item": items_df},
     key_cols=["order_id"],
-    specs=specs,
+    specs=[
+        InputSpec("order", order_schema, min_count=1, max_count=1),
+        InputSpec("item",  item_schema,  min_count=1, max_count=None),
+    ],
     output_mode=OutputMode.FLAT,
 )
 # Schema: order_id | customer | total | sku | qty | price
 # (If both schemas had a "ts" field it would become "order_ts" and "item_ts")
+# One flat row per item (Cartesian product with order)
 ```
 
 ---
 
 ### VARIANT mode (Spark 4+)
 
-Each stream is stored as a semi-structured `VARIANT` column. Ideal for schema-flexible pipelines.
+Each `max_count=1` stream is stored as a scalar `VARIANT` column; each `max_count=None` stream is stored as a `VARIANT` that holds a **JSON array**.
 
 ```python
 result = stateful_streaming_join(
@@ -343,7 +360,159 @@ from pyspark.sql.functions import variant_get
 result.select(
     "order_id",
     variant_get(F.col("order"), "$.customer", "string").alias("customer"),
-    variant_get(F.col("item"),  "$.sku",      "string").alias("sku"),
+    # item is a VARIANT array; use variant_explode or index access
+    variant_get(F.col("item"),  "$[0].sku",   "string").alias("first_sku"),
+)
+```
+
+---
+
+## Deduplication
+
+By default, `max_count=1` keeps the last-seen record and `max_count=None` accumulates all records with no deduplication.  Use `order_cols` and/or `sub_key_cols` to add ordered deduplication.
+
+### Sequence comparator
+
+`make_sequence_comparator` returns a `(new: dict, stored: dict) → bool` function that compares records column-by-column in major-to-minor order, returning `True` when `new` is "newer than" `stored`.
+
+```python
+from spark4_streaming_joins import make_sequence_comparator
+
+is_newer = make_sequence_comparator(["year", "month", "day"])
+
+is_newer({"year": 2025, "month": 3},  {"year": 2025, "month": 2})  # → True
+is_newer({"year": 2024, "month": 12}, {"year": 2025, "month": 1})  # → False
+```
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `cols` | `list[str]` | — | Column names ordered from most-significant (major) to least-significant (minor). |
+| `include_equal` | `bool` | `False` | When `True`, returns `True` when all listed columns are equal ("same-or-newer"). |
+
+> **Shortcut:** Providing `order_cols` in `InputSpec` auto-builds a `make_sequence_comparator` for you — you don't need to call it directly.
+
+---
+
+### Deduplicating single-record streams (`max_count=1`)
+
+Use `order_cols` to ensure an older record never overwrites a newer one, even if events arrive out of order.
+
+```python
+order_schema = T.StructType([
+    T.StructField("order_id", T.StringType()),
+    T.StructField("version",  T.LongType()),     # monotonically increasing
+    T.StructField("status",   T.StringType()),
+    T.StructField("total",    T.DoubleType()),
+])
+
+specs = [
+    InputSpec(
+        name="order",
+        schema=order_schema,
+        min_count=1,
+        max_count=1,
+        order_cols=["version"],   # only replace stored record if incoming version > stored
+    ),
+    InputSpec("item", item_schema, min_count=1, max_count=None),
+]
+
+result = stateful_streaming_join(
+    streams={"order": orders_df, "item": items_df},
+    key_cols=["order_id"],
+    specs=specs,
+    output_mode=OutputMode.STRUCT,
+)
+```
+
+You can also supply a custom comparator instead of `order_cols`:
+
+```python
+from spark4_streaming_joins import make_sequence_comparator
+
+# Major-to-minor: compare by (year, month, day)
+my_cmp = make_sequence_comparator(["year", "month", "day"])
+InputSpec("event", event_schema, max_count=1, comparator=my_cmp)
+
+# Or accept equal values too (for eventual-consistency / idempotent replays)
+idempotent_cmp = make_sequence_comparator(["version"], include_equal=True)
+InputSpec("order", order_schema, max_count=1, comparator=idempotent_cmp)
+```
+
+---
+
+### Deduplicating multi-record streams with sub-keys (`max_count=None`)
+
+Use `sub_key_cols` to identify *which record within the group key* a message belongs to.  
+Combine with `order_cols` (or `comparator`) to keep only the latest version of each sub-key.
+
+**Example — orders and order items:**
+
+- The shared (group) key is `order_id`.
+- Within the `item` stream there is a secondary key `item_id`.
+- Each item may be updated multiple times (version column); only the latest version of each item should be retained.
+
+```python
+order_schema = T.StructType([
+    T.StructField("order_id",  T.StringType()),
+    T.StructField("customer",  T.StringType()),
+    T.StructField("version",   T.LongType()),    # order version
+    T.StructField("total",     T.DoubleType()),
+])
+
+item_schema = T.StructType([
+    T.StructField("order_id",  T.StringType()),
+    T.StructField("item_id",   T.StringType()),  # secondary key
+    T.StructField("version",   T.LongType()),    # per-item version
+    T.StructField("sku",       T.StringType()),
+    T.StructField("qty",       T.IntegerType()),
+])
+
+specs = [
+    InputSpec(
+        name="order",
+        schema=order_schema,
+        min_count=1,
+        max_count=1,
+        order_cols=["version"],          # keep latest order version
+    ),
+    InputSpec(
+        name="item",
+        schema=item_schema,
+        min_count=1,
+        max_count=None,
+        sub_key_cols=["item_id"],        # one record per item_id per order_id
+        order_cols=["version"],          # keep latest version of each item
+    ),
+]
+
+result = stateful_streaming_join(
+    streams={"order": orders_df, "item": items_df},
+    key_cols=["order_id"],
+    specs=specs,
+    output_mode=OutputMode.STRUCT,
+)
+```
+
+**Output schema:**
+
+```
+root
+ |-- order_id: string
+ |-- order:    struct<customer: string, version: long, total: double>
+ |-- item:     array<struct<item_id: string, version: long, sku: string, qty: int>>
+```
+
+For a given `order_id`, the `item` array will contain exactly one entry per unique `item_id`, each holding the record with the highest `version`.
+
+**Composite sub-keys** work the same way — just list multiple columns:
+
+```python
+InputSpec(
+    name="item",
+    schema=item_schema,
+    max_count=None,
+    sub_key_cols=["warehouse_id", "item_id"],   # composite sub-key
+    order_cols=["version"],
 )
 ```
 
@@ -527,8 +696,13 @@ specs = [
 ]
 
 struct_schema  = build_struct_schema( ["order_id"], specs)
+# order_id | order struct | item array<struct> | payment struct
+
 flat_schema    = build_flat_schema(   ["order_id"], specs)
+# order_id | customer | total | sku | qty | price | method | status
+
 variant_schema = build_variant_schema(["order_id"], specs)
+# order_id | order VARIANT | item VARIANT | payment VARIANT
 
 # Pre-create a Delta table with the correct schema
 spark.createDataFrame([], struct_schema) \
@@ -688,10 +862,11 @@ result = (
 | Symbol | Kind | Description |
 |--------|------|-------------|
 | `stateful_streaming_join` | function | High-level entry point. Accepts a `streams` dict, `key_cols`, `specs`, and `output_mode`. Returns a joined streaming DataFrame. |
-| `InputSpec` | dataclass | Per-stream configuration: `name`, `schema`, `min_count`, `max_count`, `transform`. |
+| `InputSpec` | dataclass | Per-stream configuration: `name`, `schema`, `min_count`, `max_count`, `transform`, `sub_key_cols`, `order_cols`, `comparator`. |
 | `OutputMode` | enum | `STRUCT`, `FLAT`, `VARIANT`. Controls the shape of joined output rows. |
 | `StreamingJoinProcessor` | class | Core `StatefulProcessor` subclass. Use directly when building the pipeline manually. |
-| `build_struct_schema` | function | Infer the output `StructType` for `OutputMode.STRUCT`. |
+| `make_sequence_comparator` | function | Build a major-to-minor column comparator for use in `InputSpec.comparator`. |
+| `build_struct_schema` | function | Infer the output `StructType` for `OutputMode.STRUCT` (arrays for `max_count=None`). |
 | `build_flat_schema` | function | Infer the output `StructType` for `OutputMode.FLAT`. |
 | `build_variant_schema` | function | Infer the output `StructType` for `OutputMode.VARIANT`. |
 | `tag_stream` | function | Add a `_stream_type` literal column to a DataFrame. |
@@ -711,4 +886,4 @@ pip install pytest pandas pyarrow grpcio "protobuf>=5.0"
 python -m pytest test_spark4_streaming_joins.py -v
 ```
 
-The test suite has 65 tests covering pure-Python schema logic, mock-state processor logic, batch DataFrame helpers, and full end-to-end streaming integration tests with a real RocksDB-backed Spark session.
+The test suite covers pure-Python schema logic, mock-state processor logic (including deduplication), batch DataFrame helpers, and full end-to-end streaming integration tests with a real RocksDB-backed Spark session.
