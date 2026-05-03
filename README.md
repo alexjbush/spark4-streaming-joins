@@ -1,1 +1,714 @@
 # spark4-realtime-joins
+
+A single-file PySpark 4 library for **stateful streaming joins** across multiple input stream types, built on the Spark 4 [`transformWithState`](https://docs.databricks.com/aws/en/stateful-applications/) API.
+
+---
+
+## Table of contents
+
+1. [Overview](#overview)
+2. [Installation](#installation)
+3. [Spark session configuration](#spark-session-configuration)
+4. [Quick start — three-stream join](#quick-start--three-stream-join)
+5. [Configuration reference](#configuration-reference)
+   - [InputSpec](#inputspec)
+   - [OutputMode](#outputmode)
+6. [Output mode examples](#output-mode-examples)
+   - [STRUCT (default)](#struct-mode-default)
+   - [FLAT](#flat-mode)
+   - [VARIANT](#variant-mode-spark-4)
+7. [DataFrame helpers](#dataframe-helpers)
+   - [tag\_stream](#tag_stream)
+   - [pack\_to\_struct](#pack_to_struct)
+   - [pack\_to\_variant](#pack_to_variant)
+   - [union\_streams](#union_streams)
+8. [Factory functions](#factory-functions)
+   - [make\_transform\_with\_state](#make_transform_with_state)
+   - [make\_pack\_to\_struct\_transform](#make_pack_to_struct_transform)
+   - [make\_pack\_to\_variant\_transform](#make_pack_to_variant_transform)
+9. [Schema builders](#schema-builders)
+10. [Advanced patterns](#advanced-patterns)
+    - [Per-stream transforms](#per-stream-transforms)
+    - [Composite join keys](#composite-join-keys)
+    - [Optional streams](#optional-streams)
+    - [Building the pipeline manually](#building-the-pipeline-manually)
+11. [Public API reference](#public-api-reference)
+12. [Running the tests](#running-the-tests)
+
+---
+
+## Overview
+
+`spark4_streaming_joins` lets you declare **how** multiple event streams relate to each other and handles all the `transformWithState` plumbing automatically.
+
+Key concepts:
+
+- **`InputSpec`** — describes one input stream: its schema, how many records to keep per key, and an optional pre-join transformation.
+- **`OutputMode`** — controls the shape of the joined output row (`STRUCT`, `FLAT`, or `VARIANT`).
+- **`stateful_streaming_join`** — the single high-level entry point that wires everything together.
+
+For each grouping key the library:
+1. Stores each incoming record in per-type state (`ValueState` for `max_count=1`; `ListState` for unbounded).
+2. Waits until every *required* stream type has at least one record in state.
+3. Emits the **Cartesian product** of all per-type records as joined output rows.
+4. *Optional* stream types that have no records yet contribute a `null` slot rather than suppressing output.
+
+---
+
+## Installation
+
+Copy `spark4_streaming_joins.py` into your project (or add it to your `PYTHONPATH`).
+
+**Runtime dependencies** (PySpark 4 environment):
+
+```bash
+pip install pyspark>=4.0 pandas pyarrow grpcio "protobuf>=5.0"
+```
+
+---
+
+## Spark session configuration
+
+`transformWithState` requires the **RocksDB** state store provider (the default HDFS-backed provider does not support multiple column families).
+
+```python
+from pyspark.sql import SparkSession
+
+spark = (
+    SparkSession.builder
+    .appName("my-streaming-join")
+    # Required for transformWithState
+    .config(
+        "spark.sql.streaming.stateStore.providerClass",
+        "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider",
+    )
+    # Recommended for local development / unit tests
+    .config("spark.driver.host", "localhost")
+    .getOrCreate()
+)
+```
+
+---
+
+## Quick start — three-stream join
+
+Imagine you have three Kafka topics:
+- **`orders`** — one record per order (customer, total)
+- **`items`** — multiple line items per order (sku, quantity, price)
+- **`payments`** — one payment event per order (method, status)
+
+You want a single joined stream that emits a complete view of each order the moment all three stream types have contributed at least one record.
+
+```python
+from pyspark.sql import functions as F, types as T
+from spark4_streaming_joins import InputSpec, OutputMode, stateful_streaming_join
+
+# ── 1. Define schemas (include the join key in every schema) ─────────────────
+
+order_schema = T.StructType([
+    T.StructField("order_id",  T.StringType(),  nullable=False),
+    T.StructField("customer",  T.StringType(),  nullable=True),
+    T.StructField("total",     T.DoubleType(),  nullable=True),
+])
+
+item_schema = T.StructType([
+    T.StructField("order_id",  T.StringType(),  nullable=False),
+    T.StructField("sku",       T.StringType(),  nullable=True),
+    T.StructField("qty",       T.IntegerType(), nullable=True),
+    T.StructField("price",     T.DoubleType(),  nullable=True),
+])
+
+payment_schema = T.StructType([
+    T.StructField("order_id",  T.StringType(),  nullable=False),
+    T.StructField("method",    T.StringType(),  nullable=True),
+    T.StructField("status",    T.StringType(),  nullable=True),
+])
+
+# ── 2. Configure each input stream ───────────────────────────────────────────
+
+specs = [
+    InputSpec(
+        name="order",            # must match the key in the `streams` dict below
+        schema=order_schema,
+        min_count=1,             # required: don't emit until we have an order
+        max_count=1,             # keep only the latest order record per key
+    ),
+    InputSpec(
+        name="item",
+        schema=item_schema,
+        min_count=1,             # required: at least one item must arrive
+        max_count=None,          # keep ALL items (unbounded list)
+    ),
+    InputSpec(
+        name="payment",
+        schema=payment_schema,
+        min_count=1,             # required: only emit once payment arrives
+        max_count=1,             # keep only the latest payment record
+    ),
+]
+
+# ── 3. Read your streaming DataFrames ────────────────────────────────────────
+
+def read_kafka(topic, schema):
+    return (
+        spark.readStream.format("kafka")
+        .option("kafka.bootstrap.servers", "broker:9092")
+        .option("subscribe", topic)
+        .load()
+        .select(F.from_json(F.col("value").cast("string"), schema).alias("d"))
+        .select("d.*")
+    )
+
+orders_df   = read_kafka("orders",   order_schema)
+items_df    = read_kafka("items",    item_schema)
+payments_df = read_kafka("payments", payment_schema)
+
+# ── 4. Run the join (one call) ────────────────────────────────────────────────
+
+result = stateful_streaming_join(
+    streams={
+        "order":   orders_df,
+        "item":    items_df,
+        "payment": payments_df,
+    },
+    key_cols=["order_id"],
+    specs=specs,
+    output_mode=OutputMode.STRUCT,   # → order_id, order{…}, item{…}, payment{…}
+)
+
+# ── 5. Write the output ───────────────────────────────────────────────────────
+
+result.writeStream \
+    .outputMode("update") \
+    .format("delta") \
+    .option("checkpointLocation", "/checkpoints/order-join") \
+    .start("/tables/order-complete")
+```
+
+**Output schema** (STRUCT mode):
+
+```
+root
+ |-- order_id: string (not null)
+ |-- order:    struct<customer: string, total: double>
+ |-- item:     struct<sku: string, qty: int, price: double>
+ |-- payment:  struct<method: string, status: string>
+```
+
+Because `item` has `max_count=None`, each order emits **one output row per item** (the Cartesian product of the 1 order × N items × 1 payment). Set `max_count=1` on the item spec if you only need the latest item.
+
+---
+
+## Configuration reference
+
+### InputSpec
+
+```python
+@dataclass
+class InputSpec:
+    name:      str
+    schema:    StructType
+    min_count: int                                        = 0
+    max_count: Optional[int]                              = 1
+    transform: Optional[Callable[[DataFrame], DataFrame]] = None
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `name` | `str` | — | **Required.** Unique identifier for this stream. Used as the key in the `streams` dict, as the `_stream_type` tag value, and as the nested column name in `STRUCT`/`VARIANT` output. |
+| `schema` | `StructType` | — | **Required.** Full Spark schema of the stream, **including** the join key column(s). |
+| `min_count` | `int` | `0` | `0` = optional (emits `null` if no record exists yet). `1` = required (output is suppressed until at least one record arrives). |
+| `max_count` | `int \| None` | `1` | `1` = keep only the latest record per key (uses `ValueState`). `None` = keep all records (uses `ListState`). |
+| `transform` | `callable` | `None` | Optional `(DataFrame) → DataFrame` applied to the raw input **before** tagging/unioning. Use it to rename columns, cast types, compute derived fields, or drop PII. The `schema` must reflect the shape of the DataFrame **after** the transform. |
+
+#### `min_count` — required vs optional streams
+
+```python
+# Required — output is withheld until this stream provides a record for the key
+InputSpec("order", order_schema, min_count=1)
+
+# Optional — output is emitted even if this stream has no record yet;
+#            the corresponding output column will be null
+InputSpec("metadata", metadata_schema, min_count=0)
+```
+
+#### `max_count` — one-to-one vs one-to-many
+
+```python
+# One-to-one: keep only the latest record (e.g. latest payment status)
+InputSpec("payment", payment_schema, max_count=1)
+
+# One-to-many: keep every record (e.g. all line items on an order)
+# Each item produces a separate output row (Cartesian product with other streams)
+InputSpec("item", item_schema, max_count=None)
+```
+
+#### `transform` — reshape before joining
+
+```python
+from pyspark.sql import functions as F
+
+# Rename a column and compute a derived field
+def enrich_item(df):
+    return df.withColumn("line_total", F.col("qty") * F.col("price"))
+
+enriched_item_schema = T.StructType([
+    T.StructField("order_id",   T.StringType(),  False),
+    T.StructField("sku",        T.StringType(),  True),
+    T.StructField("qty",        T.IntegerType(), True),
+    T.StructField("price",      T.DoubleType(),  True),
+    T.StructField("line_total", T.DoubleType(),  True),  # added by transform
+])
+
+InputSpec("item", enriched_item_schema, min_count=1, max_count=None, transform=enrich_item)
+```
+
+---
+
+### OutputMode
+
+| Mode | Value | Output shape |
+|------|-------|-------------|
+| `OutputMode.STRUCT` | `"struct"` | Key columns + one nullable `struct` column per input type, named after the stream. |
+| `OutputMode.FLAT` | `"flat"` | All fields merged into a single flat row. Field-name collisions are resolved by prefixing with the stream name: `{stream}_{field}`. |
+| `OutputMode.VARIANT` | `"variant"` | Key columns + one native Spark 4 `VARIANT` column per input type. |
+
+---
+
+## Output mode examples
+
+### STRUCT mode (default)
+
+Each stream's fields are kept in their own nested struct column.
+
+```python
+result = stateful_streaming_join(
+    streams={"order": orders_df, "item": items_df},
+    key_cols=["order_id"],
+    specs=specs,
+    output_mode=OutputMode.STRUCT,
+)
+# Schema: order_id | order{customer, total} | item{sku, qty, price}
+```
+
+Downstream queries are clear and collision-free:
+
+```python
+result.select(
+    "order_id",
+    "order.customer",
+    "item.sku",
+    (F.col("item.qty") * F.col("item.price")).alias("line_total"),
+)
+```
+
+---
+
+### FLAT mode
+
+All fields are merged into a single wide row. Field-name collisions are prefixed automatically.
+
+```python
+result = stateful_streaming_join(
+    streams={"order": orders_df, "item": items_df},
+    key_cols=["order_id"],
+    specs=specs,
+    output_mode=OutputMode.FLAT,
+)
+# Schema: order_id | customer | total | sku | qty | price
+# (If both schemas had a "ts" field it would become "order_ts" and "item_ts")
+```
+
+---
+
+### VARIANT mode (Spark 4+)
+
+Each stream is stored as a semi-structured `VARIANT` column. Ideal for schema-flexible pipelines.
+
+```python
+result = stateful_streaming_join(
+    streams={"order": orders_df, "item": items_df},
+    key_cols=["order_id"],
+    specs=specs,
+    output_mode=OutputMode.VARIANT,
+)
+# Schema: order_id | order VARIANT | item VARIANT
+```
+
+Querying variant columns:
+
+```python
+from pyspark.sql.functions import variant_get
+
+result.select(
+    "order_id",
+    variant_get(F.col("order"), "$.customer", "string").alias("customer"),
+    variant_get(F.col("item"),  "$.sku",      "string").alias("sku"),
+)
+```
+
+---
+
+## DataFrame helpers
+
+These building-block functions are used internally by `stateful_streaming_join` and are exposed for when you need fine-grained control.
+
+### `tag_stream`
+
+Adds a `_stream_type` literal column so the processor can route each row to the correct state variable.
+
+```python
+from spark4_streaming_joins import tag_stream
+
+tagged_orders = tag_stream(orders_df, "order")
+# Adds: _stream_type = "order"
+```
+
+---
+
+### `pack_to_struct`
+
+Collapses all non-key columns into a single `StructType` column. Useful as a pre-join transform.
+
+```python
+from spark4_streaming_joins import pack_to_struct
+
+# Before: order_id | customer | total | region
+# After:  order_id | order_data{customer, total, region}
+packed = pack_to_struct(
+    orders_df,
+    key_cols=["order_id"],
+    struct_col_name="order_data",   # default: "data"
+)
+```
+
+---
+
+### `pack_to_variant`
+
+Like `pack_to_struct` but produces a native Spark 4 `VARIANT` column.
+
+```python
+from spark4_streaming_joins import pack_to_variant
+
+# Before: order_id | customer | total
+# After:  order_id | order_data VARIANT
+packed = pack_to_variant(
+    orders_df,
+    key_cols=["order_id"],
+    variant_col_name="order_data",  # default: "data"
+)
+```
+
+---
+
+### `union_streams`
+
+Performs `unionByName(allowMissingColumns=True)` across all tagged DataFrames. Each stream can have different columns; missing ones are filled with `null`.
+
+```python
+from spark4_streaming_joins import tag_stream, union_streams
+
+unified = union_streams(
+    tag_stream(orders_df,   "order"),
+    tag_stream(items_df,    "item"),
+    tag_stream(payments_df, "payment"),
+)
+# One DataFrame with all columns from all three streams
+# Each row carries the _stream_type tag identifying its origin
+```
+
+---
+
+## Factory functions
+
+Factory functions return `DataFrame → DataFrame` callables. This makes them easy to compose and reuse.
+
+### `make_transform_with_state`
+
+Returns a callable that groups the unified stream and runs `transformWithState`. Equivalent to `stateful_streaming_join` but accepts a pre-built unified DataFrame.
+
+```python
+from spark4_streaming_joins import (
+    InputSpec, OutputMode,
+    tag_stream, union_streams,
+    make_transform_with_state,
+)
+
+specs = [
+    InputSpec("order",   order_schema,   min_count=1, max_count=1),
+    InputSpec("item",    item_schema,    min_count=1, max_count=None),
+    InputSpec("payment", payment_schema, min_count=1, max_count=1),
+]
+
+unified = union_streams(
+    tag_stream(orders_df,   "order"),
+    tag_stream(items_df,    "item"),
+    tag_stream(payments_df, "payment"),
+)
+
+join_fn = make_transform_with_state(
+    key_cols=["order_id"],
+    specs=specs,
+    output_mode=OutputMode.STRUCT,
+    time_mode="None",             # "None" | "ProcessingTime" | "EventTime"
+)
+
+result = join_fn(unified)
+```
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `key_cols` | `list[str]` | — | Column names to group/join on. |
+| `specs` | `list[InputSpec]` | — | One `InputSpec` per input stream type. |
+| `output_mode` | `OutputMode` | `OutputMode.STRUCT` | Shape of the joined output row. |
+| `output_schema` | `StructType \| None` | `None` | Explicit output schema. If `None`, inferred automatically. |
+| `time_mode` | `str` | `"None"` | Spark time mode for `transformWithState`. |
+
+---
+
+### `make_pack_to_struct_transform`
+
+Returns a `DataFrame → DataFrame` that calls `pack_to_struct`. Convenient as the `transform` argument of `InputSpec`.
+
+```python
+from spark4_streaming_joins import InputSpec, make_pack_to_struct_transform
+
+spec = InputSpec(
+    name="order",
+    schema=order_schema,
+    min_count=1,
+    max_count=1,
+    transform=make_pack_to_struct_transform(
+        key_cols=["order_id"],
+        struct_col_name="data",  # default: "data"
+    ),
+)
+```
+
+---
+
+### `make_pack_to_variant_transform`
+
+Like `make_pack_to_struct_transform` but produces a `VARIANT` column.
+
+```python
+from spark4_streaming_joins import InputSpec, make_pack_to_variant_transform
+
+spec = InputSpec(
+    name="order",
+    schema=order_schema,
+    min_count=1,
+    max_count=1,
+    transform=make_pack_to_variant_transform(
+        key_cols=["order_id"],
+        variant_col_name="data",  # default: "data"
+    ),
+)
+```
+
+---
+
+## Schema builders
+
+Use these when you need the output schema before running the join (e.g. to pre-create a Delta table or validate against a schema registry).
+
+```python
+from spark4_streaming_joins import (
+    build_flat_schema,
+    build_struct_schema,
+    build_variant_schema,
+)
+
+specs = [
+    InputSpec("order",   order_schema,   min_count=1, max_count=1),
+    InputSpec("item",    item_schema,    min_count=1, max_count=None),
+    InputSpec("payment", payment_schema, min_count=1, max_count=1),
+]
+
+struct_schema  = build_struct_schema( ["order_id"], specs)
+flat_schema    = build_flat_schema(   ["order_id"], specs)
+variant_schema = build_variant_schema(["order_id"], specs)
+
+# Pre-create a Delta table with the correct schema
+spark.createDataFrame([], struct_schema) \
+    .write.format("delta").save("/tables/order-complete")
+```
+
+---
+
+## Advanced patterns
+
+### Per-stream transforms
+
+Use `InputSpec.transform` to reshape, enrich, or clean each stream before it enters state.
+
+> **Important:** The `schema` field of `InputSpec` must reflect the DataFrame shape **after** the transform, not before.
+
+```python
+from pyspark.sql import functions as F
+
+def clean_order(df):
+    """Convert GBP to USD and drop PII."""
+    return (
+        df.withColumn("total_usd", F.round(F.col("total_gbp") * 1.25, 2))
+          .drop("total_gbp", "email")
+    )
+
+def enrich_item(df):
+    """Add a computed line-total column."""
+    return df.withColumn("line_total", F.col("qty") * F.col("price"))
+
+# Schemas reflect the shape AFTER the transform
+cleaned_order_schema = T.StructType([
+    T.StructField("order_id",  T.StringType(), False),
+    T.StructField("customer",  T.StringType(), True),
+    T.StructField("total_usd", T.DoubleType(), True),
+])
+
+enriched_item_schema = T.StructType([
+    T.StructField("order_id",   T.StringType(),  False),
+    T.StructField("sku",        T.StringType(),  True),
+    T.StructField("qty",        T.IntegerType(), True),
+    T.StructField("price",      T.DoubleType(),  True),
+    T.StructField("line_total", T.DoubleType(),  True),
+])
+
+specs = [
+    InputSpec("order", cleaned_order_schema, min_count=1, max_count=1, transform=clean_order),
+    InputSpec("item",  enriched_item_schema, min_count=1, max_count=None, transform=enrich_item),
+]
+
+result = stateful_streaming_join(
+    streams={"order": orders_df, "item": items_df},
+    key_cols=["order_id"],
+    specs=specs,
+    output_mode=OutputMode.STRUCT,
+)
+```
+
+---
+
+### Composite join keys
+
+Pass multiple column names in `key_cols` to group on a composite key. All input schemas must include every key column.
+
+```python
+result = stateful_streaming_join(
+    streams={"order": orders_df, "item": items_df},
+    key_cols=["store_id", "order_id"],   # composite key
+    specs=specs,
+    output_mode=OutputMode.STRUCT,
+)
+```
+
+---
+
+### Optional streams
+
+Set `min_count=0` to mark a stream as optional. The join emits output even if that stream has no record yet — the corresponding output column will be `null`.
+
+```python
+specs = [
+    InputSpec("order",    order_schema,    min_count=1, max_count=1),   # required
+    InputSpec("item",     item_schema,     min_count=1, max_count=None), # required
+    InputSpec("metadata", metadata_schema, min_count=0, max_count=1),   # optional
+]
+
+result = stateful_streaming_join(
+    streams={
+        "order":    orders_df,
+        "item":     items_df,
+        "metadata": metadata_df,
+    },
+    key_cols=["order_id"],
+    specs=specs,
+    output_mode=OutputMode.STRUCT,
+)
+# result.metadata is null until a metadata event arrives for each key
+```
+
+---
+
+### Building the pipeline manually
+
+For maximum control, construct each step using the low-level helpers directly.
+
+```python
+from spark4_streaming_joins import (
+    InputSpec, OutputMode,
+    tag_stream, union_streams,
+    build_struct_schema,
+    StreamingJoinProcessor,
+)
+
+specs = [
+    InputSpec("order",   order_schema,   min_count=1, max_count=1),
+    InputSpec("item",    item_schema,    min_count=1, max_count=None),
+    InputSpec("payment", payment_schema, min_count=1, max_count=1),
+]
+key_cols = ["order_id"]
+
+# Step 1: Tag each stream
+tagged_orders   = tag_stream(orders_df,   "order")
+tagged_items    = tag_stream(items_df,    "item")
+tagged_payments = tag_stream(payments_df, "payment")
+
+# Step 2: Union all tagged streams into one
+unified = union_streams(tagged_orders, tagged_items, tagged_payments)
+
+# Step 3: Build the output schema
+output_schema = build_struct_schema(key_cols, specs)
+
+# Step 4: Instantiate the stateful processor
+processor = StreamingJoinProcessor(
+    key_cols=key_cols,
+    specs=specs,
+    output_schema=output_schema,
+    output_mode=OutputMode.STRUCT,
+)
+
+# Step 5: Apply transformWithState
+result = (
+    unified
+    .groupBy("order_id")
+    .transformWithState(
+        processor,
+        outputStructType=output_schema,
+        outputMode="update",
+        timeMode="None",
+    )
+)
+```
+
+---
+
+## Public API reference
+
+| Symbol | Kind | Description |
+|--------|------|-------------|
+| `stateful_streaming_join` | function | High-level entry point. Accepts a `streams` dict, `key_cols`, `specs`, and `output_mode`. Returns a joined streaming DataFrame. |
+| `InputSpec` | dataclass | Per-stream configuration: `name`, `schema`, `min_count`, `max_count`, `transform`. |
+| `OutputMode` | enum | `STRUCT`, `FLAT`, `VARIANT`. Controls the shape of joined output rows. |
+| `StreamingJoinProcessor` | class | Core `StatefulProcessor` subclass. Use directly when building the pipeline manually. |
+| `build_struct_schema` | function | Infer the output `StructType` for `OutputMode.STRUCT`. |
+| `build_flat_schema` | function | Infer the output `StructType` for `OutputMode.FLAT`. |
+| `build_variant_schema` | function | Infer the output `StructType` for `OutputMode.VARIANT`. |
+| `tag_stream` | function | Add a `_stream_type` literal column to a DataFrame. |
+| `pack_to_struct` | function | Collapse non-key columns into a single `StructType` column. |
+| `pack_to_variant` | function | Collapse non-key columns into a single `VariantType` column (Spark 4+). |
+| `union_streams` | function | `unionByName(allowMissingColumns=True)` across multiple tagged DataFrames. |
+| `make_transform_with_state` | function | Return a `df → df` callable wrapping `groupBy + transformWithState`. |
+| `make_pack_to_struct_transform` | function | Return a `df → df` callable that applies `pack_to_struct`. |
+| `make_pack_to_variant_transform` | function | Return a `df → df` callable that applies `pack_to_variant`. |
+
+---
+
+## Running the tests
+
+```bash
+pip install pytest pandas pyarrow grpcio "protobuf>=5.0"
+python -m pytest test_spark4_streaming_joins.py -v
+```
+
+The test suite has 65 tests covering pure-Python schema logic, mock-state processor logic, batch DataFrame helpers, and full end-to-end streaming integration tests with a real RocksDB-backed Spark session.
