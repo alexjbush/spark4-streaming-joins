@@ -200,12 +200,12 @@ def _build_flat_column_map(
 
 
 def _dict_to_tuple(data: Dict[str, Any], schema: T.StructType) -> tuple:
-    """Serialise a dict to a tuple ordered by *schema* field positions."""
+    """Serialize a dict to a tuple ordered by *schema* field positions."""
     return tuple(data.get(f.name) for f in schema.fields)
 
 
 def _tuple_to_dict(tup: tuple, schema: T.StructType) -> Dict[str, Any]:
-    """Deserialise a state tuple to a dict keyed by *schema* field names."""
+    """Deserialize a state tuple to a dict keyed by *schema* field names."""
     return {f.name: tup[i] for i, f in enumerate(schema.fields)}
 
 

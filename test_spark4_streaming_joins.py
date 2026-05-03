@@ -1,7 +1,7 @@
 """
 Unit tests for spark4_streaming_joins
 ======================================
-Tests are organised into four groups:
+Tests are organized into five groups:
 
 1. **InputSpec validation** – pure Python, no Spark needed.
 2. **Schema builders** – pure Python, no Spark needed.
