@@ -19,9 +19,8 @@ Run with::
 from __future__ import annotations
 
 import json
-import os
-from typing import Any, Dict, Iterator, List, Optional, Tuple
-from unittest.mock import MagicMock, patch
+from typing import Any, Dict, Iterator, List
+from unittest.mock import MagicMock
 
 import pytest
 from pyspark.sql import Row, SparkSession
@@ -47,7 +46,6 @@ from spark4_streaming_joins import (
     make_transform_with_state,
     pack_to_struct,
     pack_to_variant,
-    stateful_streaming_join,
     tag_stream,
     union_streams,
 )
@@ -138,7 +136,9 @@ class TestInputSpecValidation:
             InputSpec("a", ORDER_SCHEMA, max_count=-1)
 
     def test_transform_stored(self):
-        fn = lambda df: df
+        def fn(df):
+            return df
+
         spec = InputSpec("a", ORDER_SCHEMA, transform=fn)
         assert spec.transform is fn
 
@@ -167,7 +167,9 @@ class TestInputSpecValidation:
         assert spec.comparator({"total": 5}, {"total": 10}) is False
 
     def test_explicit_comparator_not_overridden(self):
-        custom = lambda a, b: False
+        def custom(a, b):
+            return False
+
         spec = InputSpec("a", ORDER_SCHEMA, comparator=custom)
         assert spec.comparator is custom
 
