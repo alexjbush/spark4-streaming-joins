@@ -7,8 +7,11 @@ A PySpark 4 library for multi-input stateful streaming joins using the
 Public surface
 --------------
 Classes
-    InputSpec           – per-input-type configuration
-    OutputMode          – how the joined record is laid out
+    InputSpec           – per-input-type configuration (schema optional, inferred
+                          from DataFrame when using StreamInput)
+    StreamInput         – combines a DataFrame with its InputSpec configuration;
+                          schema is inferred automatically from the DataFrame
+    OutputMode          – built-in output layout sentinels (FLAT, STRUCT, VARIANT)
     StreamingJoinProcessor – core :class:`StatefulProcessor` subclass
 
 Comparator helpers
@@ -18,6 +21,11 @@ Schema helpers
     build_flat_schema   – schema for OutputMode.FLAT
     build_struct_schema – schema for OutputMode.STRUCT
     build_variant_schema – schema for OutputMode.VARIANT
+
+Output formatter factories (return ``(key_values, current_state) → Iterator[Row]`` callables)
+    make_flat_output    – built-in FLAT formatter factory
+    make_struct_output  – built-in STRUCT formatter factory
+    make_variant_output – built-in VARIANT formatter factory (internal JSON-string repr)
 
 DataFrame helpers
     tag_stream          – add ``_stream_type`` column
@@ -37,7 +45,7 @@ High-level entry point
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from itertools import product as _cartesian
 from typing import (
@@ -48,6 +56,7 @@ from typing import (
     List,
     Optional,
     Tuple,
+    Union,
 )
 
 from pyspark.sql import DataFrame
@@ -89,11 +98,32 @@ class OutputMode(str, Enum):
         The output contains the shared key columns plus one
         :class:`~pyspark.sql.types.VariantType` column per input type
         (Spark 4+, named after the type).
+
+    Users may also pass a custom **output formatter** callable instead of one
+    of these enum values.  A formatter has the signature::
+
+        (key_values: dict, current_state: dict) -> Iterator[Row]
+
+    where *key_values* is ``{col: value}`` for the grouping key columns and
+    *current_state* is ``{spec_name: [record_dict, ...]}`` for every declared
+    input type.  Use the factory functions :func:`make_flat_output`,
+    :func:`make_struct_output`, or :func:`make_variant_output` to obtain a
+    pre-built formatter, or provide any callable that matches the signature.
     """
 
     FLAT = "flat"
     STRUCT = "struct"
     VARIANT = "variant"
+
+
+# Type alias for a custom output formatter callable.
+# Signature: (key_values, current_state) -> Iterator[Row]
+# key_values    – {col: value} for the grouping key columns
+# current_state – {spec_name: [record_dict, ...]} (always a list, even for max_count=1)
+OutputFormatter = Callable[
+    [Dict[str, Any], Dict[str, List[Dict[str, Any]]]],
+    Iterator[Row],
+]
 
 
 # ---------------------------------------------------------------------------
@@ -182,7 +212,10 @@ class InputSpec:
         name in the output).
     schema:
         Full :class:`~pyspark.sql.types.StructType` of the input stream,
-        *including* the key columns.
+        *including* the key columns.  May be omitted (``None``) when using
+        :class:`StreamInput`, which infers the schema automatically from the
+        DataFrame.  Schema must be provided before the spec is passed to any
+        schema-building or processor function.
     min_count:
         Minimum number of records that must be present in state (per key)
         before a joined result is emitted.  ``0`` = optional, ``1`` = required.
@@ -224,7 +257,7 @@ class InputSpec:
     """
 
     name: str
-    schema: T.StructType
+    schema: Optional[T.StructType] = None
     min_count: int = 0
     max_count: Optional[int] = 1
     transform: Optional[Callable[[DataFrame], DataFrame]] = None
@@ -250,6 +283,117 @@ class InputSpec:
 
 
 # ---------------------------------------------------------------------------
+# Combined stream-input (DataFrame + spec params in one object)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class StreamInput:
+    """Combines a streaming DataFrame with its join configuration.
+
+    The schema is automatically inferred from the DataFrame (after applying
+    the optional ``transform``), so you do not need to provide it explicitly.
+
+    This is the preferred high-level way to declare inputs for
+    :func:`stateful_streaming_join`.
+
+    Parameters
+    ----------
+    df:
+        The streaming (or batch) DataFrame for this input.
+    name:
+        Unique identifier for this stream.  Used as the ``_stream_type`` tag
+        value and as the nested column name in ``STRUCT``/``VARIANT`` output.
+    min_count:
+        ``0`` = optional, ``1`` = required (same as :class:`InputSpec`).
+    max_count:
+        ``1`` = scalar ``ValueState``, ``None`` = ``ListState``
+        (same as :class:`InputSpec`).
+    transform:
+        Optional ``DataFrame → DataFrame`` applied before joining.  The
+        schema is inferred from the DataFrame **after** this transform, so
+        you do not need to declare a separate post-transform schema.
+    sub_key_cols:
+        Secondary-key columns for deduplication (requires ``max_count=None``).
+    order_cols:
+        Columns for major-to-minor ordering / deduplication.  A
+        :func:`make_sequence_comparator` is built automatically when
+        provided without an explicit ``comparator``.
+    comparator:
+        Custom ``(new: dict, stored: dict) → bool`` comparator.
+
+    Examples
+    --------
+    >>> from spark4_streaming_joins import StreamInput, stateful_streaming_join
+    >>>
+    >>> result = stateful_streaming_join(
+    ...     inputs=[
+    ...         StreamInput(orders_df,  "order", min_count=1, max_count=1),
+    ...         StreamInput(items_df,   "item",  min_count=1, max_count=None),
+    ...     ],
+    ...     key_cols=["order_id"],
+    ... )
+    """
+
+    df: DataFrame
+    name: str
+    min_count: int = 0
+    max_count: Optional[int] = 1
+    transform: Optional[Callable[[DataFrame], DataFrame]] = None
+    sub_key_cols: Optional[List[str]] = None
+    order_cols: Optional[List[str]] = None
+    comparator: Optional[Callable[[Dict[str, Any], Dict[str, Any]], bool]] = None
+
+    # Computed in __post_init__; not an __init__ parameter.
+    _effective_df: DataFrame = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # Apply transform eagerly (plan-only, no computation) to get effective df.
+        self._effective_df = (
+            self.transform(self.df) if self.transform is not None else self.df
+        )
+        # Run the same cardinality / sub-key validations as InputSpec.
+        if self.min_count not in (0, 1):
+            raise ValueError(
+                f"StreamInput.min_count must be 0 or 1, got {self.min_count!r}"
+            )
+        if self.max_count is not None and self.max_count < 1:
+            raise ValueError(
+                f"StreamInput.max_count must be None or >= 1, got {self.max_count!r}"
+            )
+        if self.sub_key_cols is not None and self.max_count is not None:
+            raise ValueError("StreamInput.sub_key_cols requires max_count=None")
+        if self.order_cols is not None and self.comparator is None:
+            self.comparator = make_sequence_comparator(self.order_cols)
+
+    @property
+    def schema(self) -> T.StructType:
+        """Effective Spark schema of the DataFrame after applying ``transform``."""
+        return self._effective_df.schema
+
+    def get_df(self) -> DataFrame:
+        """Return the DataFrame with ``transform`` already applied."""
+        return self._effective_df
+
+    def to_spec(self) -> InputSpec:
+        """Convert to an :class:`InputSpec` with schema inferred from the DataFrame.
+
+        The ``transform`` is set to ``None`` in the produced spec because it
+        has already been applied to the DataFrame returned by :meth:`get_df`.
+        """
+        return InputSpec(
+            name=self.name,
+            schema=self.schema,
+            min_count=self.min_count,
+            max_count=self.max_count,
+            transform=None,
+            sub_key_cols=self.sub_key_cols,
+            order_cols=self.order_cols,
+            comparator=self.comparator,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Internal schema / column-name helpers
 # ---------------------------------------------------------------------------
 
@@ -259,6 +403,11 @@ def _key_fields(key_cols: List[str], specs: List[InputSpec]) -> List[T.StructFie
     sourced from the first spec that declares each key column."""
     key_field_map: Dict[str, T.StructField] = {}
     for spec in specs:
+        if spec.schema is None:
+            raise ValueError(
+                f"InputSpec '{spec.name}' has no schema. Provide schema= explicitly "
+                f"or use StreamInput(df, ...) to infer the schema from a DataFrame."
+            )
         for f in spec.schema.fields:
             if f.name in key_cols and f.name not in key_field_map:
                 key_field_map[f.name] = f
@@ -434,6 +583,196 @@ def _build_variant_schema_internal(
 
 
 # ---------------------------------------------------------------------------
+# Output formatter factory functions
+# ---------------------------------------------------------------------------
+
+
+def make_flat_output(
+    key_cols: List[str],
+    specs: List[InputSpec],
+    output_schema: Optional[T.StructType] = None,
+) -> "OutputFormatter":
+    """Return a FLAT output formatter callable.
+
+    The returned callable has the signature
+    ``(key_values: dict, current_state: dict) -> Iterator[Row]`` and emits
+    one row per Cartesian-product combination of all per-type record lists.
+
+    This is the default formatter used by :attr:`OutputMode.FLAT`.  You can
+    use it as a starting point for a custom formatter by calling it and then
+    post-processing the yielded rows, or replace it entirely with your own
+    callable.
+
+    Parameters
+    ----------
+    key_cols:
+        Names of the grouping key columns.
+    specs:
+        List of :class:`InputSpec` objects.
+    output_schema:
+        Explicit output schema.  If ``None``, inferred via
+        :func:`build_flat_schema`.
+
+    Returns
+    -------
+    callable ``(key_values, current_state) -> Iterator[Row]``
+    """
+    actual_schema: T.StructType = output_schema or build_flat_schema(key_cols, specs)
+    flat_col_map: Dict[Tuple[str, str], str] = _build_flat_column_map(key_cols, specs)
+
+    def _emit(
+        key_values: Dict[str, Any],
+        current_state: Dict[str, List[Dict[str, Any]]],
+    ) -> Iterator[Row]:
+        type_record_lists: List[List[Optional[Dict[str, Any]]]] = []
+        for spec in specs:
+            records: List[Optional[Dict[str, Any]]] = (
+                current_state.get(spec.name) or [None]
+            )
+            type_record_lists.append(records)
+        names = [spec.name for spec in specs]
+        for combo in _cartesian(*type_record_lists):
+            data_by_type: Dict[str, Optional[Dict[str, Any]]] = dict(
+                zip(names, combo)
+            )
+            row_dict: Dict[str, Any] = dict(key_values)
+            for spec in specs:
+                data = data_by_type.get(spec.name) or {}
+                for orig_name, value in data.items():
+                    out_name = flat_col_map.get((spec.name, orig_name), orig_name)
+                    row_dict[out_name] = value
+            yield Row(
+                **{f.name: row_dict.get(f.name) for f in actual_schema.fields}
+            )
+
+    return _emit
+
+
+def make_struct_output(
+    key_cols: List[str],
+    specs: List[InputSpec],
+    output_schema: Optional[T.StructType] = None,
+) -> "OutputFormatter":
+    """Return a STRUCT output formatter callable.
+
+    The returned callable has the signature
+    ``(key_values: dict, current_state: dict) -> Iterator[Row]`` and emits
+    **one** row per key.  ``max_count=1`` specs produce a scalar struct
+    column; ``max_count=None`` specs produce an array column.
+
+    This is the default formatter used by :attr:`OutputMode.STRUCT`.
+
+    Parameters
+    ----------
+    key_cols:
+        Names of the grouping key columns.
+    specs:
+        List of :class:`InputSpec` objects.
+    output_schema:
+        Explicit output schema.  If ``None``, inferred via
+        :func:`build_struct_schema`.
+
+    Returns
+    -------
+    callable ``(key_values, current_state) -> Iterator[Row]``
+    """
+    actual_schema: T.StructType = output_schema or build_struct_schema(key_cols, specs)
+    data_schemas: Dict[str, T.StructType] = {
+        spec.name: _data_fields(spec, key_cols) for spec in specs
+    }
+
+    def _emit(
+        key_values: Dict[str, Any],
+        current_state: Dict[str, List[Dict[str, Any]]],
+    ) -> Iterator[Row]:
+        row_dict: Dict[str, Any] = dict(key_values)
+        for spec in specs:
+            records = current_state.get(spec.name, [])
+            data_schema = data_schemas[spec.name]
+            if spec.max_count is None:
+                row_dict[spec.name] = (
+                    [
+                        Row(
+                            **{
+                                f.name: rec.get(f.name)
+                                for f in data_schema.fields
+                            }
+                        )
+                        for rec in records
+                    ]
+                    if records
+                    else None
+                )
+            else:
+                data = records[0] if records else None
+                row_dict[spec.name] = (
+                    Row(
+                        **{f.name: data.get(f.name) for f in data_schema.fields}
+                    )
+                    if data is not None
+                    else None
+                )
+        yield Row(
+            **{f.name: row_dict.get(f.name) for f in actual_schema.fields}
+        )
+
+    return _emit
+
+
+def make_variant_output(
+    key_cols: List[str],
+    specs: List[InputSpec],
+    output_schema: Optional[T.StructType] = None,
+) -> "OutputFormatter":
+    """Return a VARIANT output formatter callable (internal JSON-string representation).
+
+    The returned callable has the signature
+    ``(key_values: dict, current_state: dict) -> Iterator[Row]`` and emits
+    **one** row per key where each spec column is a JSON string.
+    :func:`make_transform_with_state` applies
+    :func:`~pyspark.sql.functions.parse_json` to convert these to native
+    ``VARIANT`` values.
+
+    This is the internal formatter used by :attr:`OutputMode.VARIANT`.
+
+    Parameters
+    ----------
+    key_cols:
+        Names of the grouping key columns.
+    specs:
+        List of :class:`InputSpec` objects.
+    output_schema:
+        Explicit output schema (using ``StringType`` for spec columns).
+        If ``None``, inferred via :func:`_build_variant_schema_internal`.
+
+    Returns
+    -------
+    callable ``(key_values, current_state) -> Iterator[Row]``
+    """
+    actual_schema: T.StructType = (
+        output_schema or _build_variant_schema_internal(key_cols, specs)
+    )
+
+    def _emit(
+        key_values: Dict[str, Any],
+        current_state: Dict[str, List[Dict[str, Any]]],
+    ) -> Iterator[Row]:
+        row_dict: Dict[str, Any] = dict(key_values)
+        for spec in specs:
+            records = current_state.get(spec.name, [])
+            if spec.max_count is None:
+                row_dict[spec.name] = json.dumps(records) if records else None
+            else:
+                data = records[0] if records else None
+                row_dict[spec.name] = json.dumps(data) if data is not None else None
+        yield Row(
+            **{f.name: row_dict.get(f.name) for f in actual_schema.fields}
+        )
+
+    return _emit
+
+
+# ---------------------------------------------------------------------------
 # Core stateful processor
 # ---------------------------------------------------------------------------
 
@@ -493,24 +832,33 @@ class StreamingJoinProcessor(StatefulProcessor):
         key_cols: List[str],
         specs: List[InputSpec],
         output_schema: T.StructType,
-        output_mode: OutputMode = OutputMode.STRUCT,
+        output_mode: Union[OutputMode, "OutputFormatter"] = OutputMode.STRUCT,
     ) -> None:
         self._key_cols: List[str] = key_cols
         self._spec_list: List[InputSpec] = specs
         self._specs: Dict[str, InputSpec] = {s.name: s for s in specs}
         self._output_schema: T.StructType = output_schema
-        self._output_mode: OutputMode = OutputMode(output_mode)
-        self._flat_col_map: Dict[Tuple[str, str], str] = (
-            _build_flat_column_map(key_cols, specs)
-            if self._output_mode == OutputMode.FLAT
-            else {}
-        )
         # data schemas per spec (computed once, used for tuple ↔ dict conversion)
         self._data_schemas: Dict[str, T.StructType] = {
             spec.name: _data_fields(spec, key_cols) for spec in specs
         }
         # populated in init()
         self._states: Dict[str, Any] = {}
+
+        # Determine the emit function.
+        # A custom formatter is any callable that is NOT an OutputMode enum value.
+        if callable(output_mode) and not isinstance(output_mode, OutputMode):
+            self._output_mode: Optional[OutputMode] = None
+            self._emit_fn: "OutputFormatter" = output_mode
+        else:
+            om = OutputMode(output_mode)
+            self._output_mode = om
+            if om == OutputMode.FLAT:
+                self._emit_fn = make_flat_output(key_cols, specs, output_schema)
+            elif om == OutputMode.STRUCT:
+                self._emit_fn = make_struct_output(key_cols, specs, output_schema)
+            else:  # VARIANT
+                self._emit_fn = make_variant_output(key_cols, specs, output_schema)
 
     # ------------------------------------------------------------------
     # StatefulProcessor interface
@@ -700,113 +1048,8 @@ class StreamingJoinProcessor(StatefulProcessor):
         key_values: Dict[str, Any],
         current_state: Dict[str, List[Dict[str, Any]]],
     ) -> Iterator[Row]:
-        """Yield formatted output rows.
-
-        * :attr:`OutputMode.FLAT` – Cartesian product of all per-type record
-          lists (one row per combination).
-        * :attr:`OutputMode.STRUCT` / :attr:`OutputMode.VARIANT` – a single
-          output row where ``max_count=None`` specs appear as array columns
-          and ``max_count=1`` specs appear as scalar struct/variant columns.
-        """
-        if self._output_mode == OutputMode.FLAT:
-            # Cartesian product – one row per per-type combination
-            type_record_lists: List[List[Optional[Dict[str, Any]]]] = []
-            for spec in self._spec_list:
-                records: List[Optional[Dict[str, Any]]] = (
-                    current_state.get(spec.name) or [None]
-                )
-                type_record_lists.append(records)
-            names = [spec.name for spec in self._spec_list]
-            for combo in _cartesian(*type_record_lists):
-                data_by_type: Dict[str, Optional[Dict[str, Any]]] = dict(
-                    zip(names, combo)
-                )
-                yield self._format_flat(key_values, data_by_type)
-        else:
-            # Single output row with arrays for many-side specs
-            data_by_type_array: Dict[str, Any] = {}
-            for spec in self._spec_list:
-                records = current_state.get(spec.name, [])
-                if spec.max_count is None:
-                    data_by_type_array[spec.name] = records  # list of dicts
-                else:
-                    data_by_type_array[spec.name] = (
-                        records[0] if records else None
-                    )
-            if self._output_mode == OutputMode.STRUCT:
-                yield self._format_struct(key_values, data_by_type_array)
-            else:
-                yield self._format_variant(key_values, data_by_type_array)
-
-    def _format_flat(
-        self,
-        key_values: Dict[str, Any],
-        data_by_type: Dict[str, Optional[Dict[str, Any]]],
-    ) -> Row:
-        row_dict: Dict[str, Any] = dict(key_values)
-        for spec in self._spec_list:
-            data = data_by_type.get(spec.name) or {}
-            for orig_name, value in data.items():
-                out_name = self._flat_col_map.get(
-                    (spec.name, orig_name), orig_name
-                )
-                row_dict[out_name] = value
-        return Row(**{f.name: row_dict.get(f.name) for f in self._output_schema.fields})
-
-    def _format_struct(
-        self,
-        key_values: Dict[str, Any],
-        data_by_type: Dict[str, Any],
-    ) -> Row:
-        """Format a single output row in STRUCT mode.
-
-        For ``max_count=1`` specs, *data_by_type[name]* is a single dict or
-        ``None``.  For ``max_count=None`` specs, it is a list of dicts (may
-        be empty).
-        """
-        row_dict: Dict[str, Any] = dict(key_values)
-        for spec in self._spec_list:
-            data = data_by_type.get(spec.name)
-            data_schema = self._data_schemas[spec.name]
-            if spec.max_count is None:
-                records: List[Dict[str, Any]] = data or []
-                row_dict[spec.name] = (
-                    [
-                        Row(**{f.name: rec.get(f.name) for f in data_schema.fields})
-                        for rec in records
-                    ]
-                    if records
-                    else None
-                )
-            else:
-                if data is None:
-                    row_dict[spec.name] = None
-                else:
-                    row_dict[spec.name] = Row(
-                        **{f.name: data.get(f.name) for f in data_schema.fields}
-                    )
-        return Row(**{f.name: row_dict.get(f.name) for f in self._output_schema.fields})
-
-    def _format_variant(
-        self,
-        key_values: Dict[str, Any],
-        data_by_type: Dict[str, Any],
-    ) -> Row:
-        """Format a single output row in VARIANT mode (internal JSON strings).
-
-        For ``max_count=None`` specs the column value is a JSON *array*
-        string; :func:`make_transform_with_state` converts it to a native
-        ``VARIANT`` via :func:`~pyspark.sql.functions.parse_json`.
-        """
-        row_dict: Dict[str, Any] = dict(key_values)
-        for spec in self._spec_list:
-            data = data_by_type.get(spec.name)
-            if spec.max_count is None:
-                records = data or []
-                row_dict[spec.name] = json.dumps(records) if records else None
-            else:
-                row_dict[spec.name] = json.dumps(data) if data is not None else None
-        return Row(**{f.name: row_dict.get(f.name) for f in self._output_schema.fields})
+        """Delegate to the stored emit function (built-in or custom)."""
+        yield from self._emit_fn(key_values, current_state)
 
 
 # ---------------------------------------------------------------------------
@@ -991,17 +1234,17 @@ def make_pack_to_variant_transform(
 def make_transform_with_state(
     key_cols: List[str],
     specs: List[InputSpec],
-    output_mode: OutputMode = OutputMode.STRUCT,
+    output_mode: Union[OutputMode, "OutputFormatter"] = OutputMode.STRUCT,
     output_schema: Optional[T.StructType] = None,
     time_mode: str = "None",
 ) -> Callable[[DataFrame], DataFrame]:
     """Return a ``DataFrame → DataFrame`` transform that applies the stateful join.
 
-    The returned callable expects a *grouped* streaming DataFrame that has
+    The returned callable expects a *unified* streaming DataFrame that has
     already been tagged and unioned (i.e. the output of
-    :func:`union_streams` grouped by *key_cols*).  It applies
-    ``transformWithState`` and, for :attr:`OutputMode.VARIANT`, converts the
-    internal JSON-string columns to native ``VARIANT`` columns via
+    :func:`union_streams`).  It groups by *key_cols*, applies
+    ``transformWithState``, and — for :attr:`OutputMode.VARIANT` — converts
+    the internal JSON-string columns to native ``VARIANT`` columns via
     :func:`~pyspark.sql.functions.parse_json`.
 
     Parameters
@@ -1011,10 +1254,16 @@ def make_transform_with_state(
     specs:
         List of :class:`InputSpec` objects describing each input stream.
     output_mode:
-        How joined records are laid out.
+        How joined records are laid out.  Accepts one of the built-in
+        :class:`OutputMode` enum values **or** a custom
+        :data:`OutputFormatter` callable
+        ``(key_values: dict, current_state: dict) -> Iterator[Row]``.
+        When a custom formatter is supplied, *output_schema* **must** also be
+        provided so that ``transformWithState`` knows the row structure.
     output_schema:
-        Explicit output schema.  If ``None``, inferred from *output_mode* and
-        *specs* using the appropriate ``build_*_schema`` function.
+        Explicit output schema.  If ``None``, inferred from *output_mode*
+        and *specs* using the appropriate ``build_*_schema`` function.
+        **Required** when *output_mode* is a custom callable.
     time_mode:
         Spark ``transformWithState`` time mode: ``"None"`` (default),
         ``"ProcessingTime"``, or ``"EventTime"``.
@@ -1023,27 +1272,37 @@ def make_transform_with_state(
     -------
     callable ``(DataFrame) -> DataFrame``
     """
-    om = OutputMode(output_mode)
+    is_custom = callable(output_mode) and not isinstance(output_mode, OutputMode)
 
-    # Determine the final (user-visible) schema
-    if output_schema is None:
-        if om == OutputMode.FLAT:
-            final_schema = build_flat_schema(key_cols, specs)
-        elif om == OutputMode.STRUCT:
-            final_schema = build_struct_schema(key_cols, specs)
-        else:
-            final_schema = build_variant_schema(key_cols, specs)
+    if is_custom:
+        if output_schema is None:
+            raise ValueError(
+                "output_schema is required when output_mode is a custom formatter callable"
+            )
+        internal_schema = output_schema
+        apply_variant_postprocess = False
     else:
-        final_schema = output_schema
+        om = OutputMode(output_mode)
+        # Determine the final (user-visible) schema
+        if output_schema is None:
+            if om == OutputMode.FLAT:
+                final_schema = build_flat_schema(key_cols, specs)
+            elif om == OutputMode.STRUCT:
+                final_schema = build_struct_schema(key_cols, specs)
+            else:
+                final_schema = build_variant_schema(key_cols, specs)
+        else:
+            final_schema = output_schema
 
-    # For VARIANT, the processor emits JSON strings; use StringType internally
-    internal_schema = (
-        _build_variant_schema_internal(key_cols, specs)
-        if om == OutputMode.VARIANT
-        else final_schema
-    )
+        # For VARIANT, the processor emits JSON strings; use StringType internally
+        internal_schema = (
+            _build_variant_schema_internal(key_cols, specs)
+            if om == OutputMode.VARIANT
+            else final_schema
+        )
+        apply_variant_postprocess = om == OutputMode.VARIANT
 
-    processor = StreamingJoinProcessor(key_cols, specs, internal_schema, om)
+    processor = StreamingJoinProcessor(key_cols, specs, internal_schema, output_mode)
 
     def _transform(df: DataFrame) -> DataFrame:
         grouped = df.groupBy(*[F.col(k) for k in key_cols])
@@ -1053,7 +1312,7 @@ def make_transform_with_state(
             outputMode="update",
             timeMode=time_mode,
         )
-        if om == OutputMode.VARIANT:
+        if apply_variant_postprocess:
             for spec in specs:
                 result = result.withColumn(
                     spec.name, F.parse_json(F.col(spec.name))
@@ -1069,16 +1328,20 @@ def make_transform_with_state(
 
 
 def stateful_streaming_join(
-    streams: Dict[str, DataFrame],
+    inputs: Union[List["StreamInput"], Dict[str, DataFrame]],
     key_cols: List[str],
-    specs: List[InputSpec],
-    output_mode: OutputMode = OutputMode.STRUCT,
+    specs: Optional[List[InputSpec]] = None,
+    output_mode: Union[OutputMode, "OutputFormatter"] = OutputMode.STRUCT,
     output_schema: Optional[T.StructType] = None,
     time_mode: str = "None",
 ) -> DataFrame:
     """Perform a stateful streaming join across multiple input streams.
 
-    This is the primary high-level API.  Internally it:
+    This is the primary high-level API.  It accepts either a list of
+    :class:`StreamInput` objects (**recommended**) or the legacy
+    ``streams`` dict + ``specs`` list pair.
+
+    Internally it:
 
     1. Applies any per-spec ``transform`` callables to the raw DataFrames.
     2. Tags each stream with its type name via :func:`tag_stream`.
@@ -1087,17 +1350,28 @@ def stateful_streaming_join(
 
     Parameters
     ----------
-    streams:
-        ``{spec_name: DataFrame}`` mapping.  Each key must match the ``name``
-        of exactly one entry in *specs*.
+    inputs:
+        **Preferred form** — a list of :class:`StreamInput` objects, each
+        bundling a DataFrame with its join configuration.  Schema is
+        inferred automatically from each DataFrame, so you do not need to
+        provide it separately.
+
+        **Legacy form** — a ``{spec_name: DataFrame}`` mapping.  When this
+        form is used, *specs* must also be provided.  Each key must match
+        the ``name`` of exactly one entry in *specs*.
     key_cols:
         Names of the join-key columns (present in all input streams).
     specs:
         List of :class:`InputSpec` objects describing each input stream.
+        Required only when *inputs* is a dict.
     output_mode:
-        How joined records are laid out in the output.
+        How joined records are laid out in the output.  Accepts one of the
+        built-in :class:`OutputMode` enum values or a custom
+        :data:`OutputFormatter` callable.
     output_schema:
-        Explicit output schema (optional; inferred when ``None``).
+        Explicit output schema (optional; inferred when ``None`` for
+        built-in output modes).  **Required** when *output_mode* is a
+        custom callable.
     time_mode:
         Spark ``transformWithState`` time mode.
 
@@ -1109,22 +1383,29 @@ def stateful_streaming_join(
     Raises
     ------
     ValueError
-        If a DataFrame is missing for any declared spec.
+        If a DataFrame is missing for any declared spec, or if *specs* is
+        not provided when using the legacy dict form.
 
     Examples
     --------
+    **Preferred — using StreamInput (schema inferred automatically):**
+
+    >>> from spark4_streaming_joins import StreamInput, OutputMode, stateful_streaming_join
+    >>>
+    >>> result = stateful_streaming_join(
+    ...     inputs=[
+    ...         StreamInput(orders_df, "order", min_count=1, max_count=1),
+    ...         StreamInput(items_df,  "item",  min_count=1, max_count=None),
+    ...     ],
+    ...     key_cols=["order_id"],
+    ...     output_mode=OutputMode.STRUCT,
+    ... )
+
+    **Legacy — using streams dict + InputSpec list:**
+
     >>> from pyspark.sql import types as T
     >>> from spark4_streaming_joins import InputSpec, OutputMode, stateful_streaming_join
     >>>
-    >>> order_schema = T.StructType([
-    ...     T.StructField("order_id", T.StringType()),
-    ...     T.StructField("total", T.DoubleType()),
-    ... ])
-    >>> item_schema = T.StructType([
-    ...     T.StructField("order_id", T.StringType()),
-    ...     T.StructField("sku", T.StringType()),
-    ...     T.StructField("qty", T.IntegerType()),
-    ... ])
     >>> specs = [
     ...     InputSpec("order", order_schema, min_count=1, max_count=1),
     ...     InputSpec("item",  item_schema,  min_count=1, max_count=None),
@@ -1135,22 +1416,36 @@ def stateful_streaming_join(
     ...     specs=specs,
     ...     output_mode=OutputMode.STRUCT,
     ... )
-    >>> # result schema: order_id | order{total} | item ARRAY<struct<sku, qty>>
     """
-    tagged: List[DataFrame] = []
-    for spec in specs:
-        df = streams.get(spec.name)
-        if df is None:
+    # ── Normalise input to (specs_list, tagged_dfs) ────────────────────────
+    if isinstance(inputs, list):
+        # New API: List[StreamInput]
+        specs_list: List[InputSpec] = [inp.to_spec() for inp in inputs]
+        tagged: List[DataFrame] = [
+            tag_stream(inp.get_df(), inp.name) for inp in inputs
+        ]
+    else:
+        # Legacy API: streams dict + specs list
+        streams: Dict[str, DataFrame] = inputs
+        if specs is None:
             raise ValueError(
-                f"No DataFrame provided for InputSpec '{spec.name}'"
+                "specs must be provided when inputs is a dict of DataFrames. "
+                "Use a list of StreamInput objects to avoid providing specs separately."
             )
-        if spec.transform is not None:
-            df = spec.transform(df)
-        df = tag_stream(df, spec.name)
-        tagged.append(df)
+        specs_list = specs
+        tagged = []
+        for spec in specs_list:
+            df = streams.get(spec.name)
+            if df is None:
+                raise ValueError(
+                    f"No DataFrame provided for InputSpec '{spec.name}'"
+                )
+            if spec.transform is not None:
+                df = spec.transform(df)
+            tagged.append(tag_stream(df, spec.name))
 
     unified = union_streams(*tagged)
     transform_fn = make_transform_with_state(
-        key_cols, specs, output_mode, output_schema, time_mode
+        key_cols, specs_list, output_mode, output_schema, time_mode
     )
     return transform_fn(unified)
