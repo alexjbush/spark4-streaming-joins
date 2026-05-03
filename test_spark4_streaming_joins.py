@@ -60,6 +60,8 @@ from spark4_streaming_joins import (
 # Shared fixtures
 # ---------------------------------------------------------------------------
 
+KEY_COLS = ["order_id"]
+
 ORDER_SCHEMA = T.StructType(
     [
         T.StructField("order_id", T.StringType(), nullable=False),
@@ -75,13 +77,6 @@ ITEM_SCHEMA = T.StructType(
         T.StructField("qty", T.IntegerType(), nullable=True),
     ]
 )
-
-KEY_COLS = ["order_id"]
-
-ORDER_SPEC = InputSpec("order", ORDER_SCHEMA, min_count=1, max_count=1)
-ITEM_SPEC = InputSpec("item", ITEM_SCHEMA, min_count=1, max_count=None)
-
-ALL_SPECS = [ORDER_SPEC, ITEM_SPEC]
 
 
 @pytest.fixture(scope="module")
@@ -109,6 +104,26 @@ def spark():
     session.stop()
 
 
+@pytest.fixture(scope="module")
+def order_input(spark):
+    """StreamInput for the 'order' stream (required, scalar)."""
+    df = spark.createDataFrame([("O1", "Alice", 50.0)], ORDER_SCHEMA)
+    return StreamInput(df, "order", min_count=1, max_count=1)
+
+
+@pytest.fixture(scope="module")
+def item_input(spark):
+    """StreamInput for the 'item' stream (required, list)."""
+    df = spark.createDataFrame([("O1", "X1", 1)], ITEM_SCHEMA)
+    return StreamInput(df, "item", min_count=1, max_count=None)
+
+
+@pytest.fixture(scope="module")
+def all_inputs(order_input, item_input):
+    """Both stream inputs combined."""
+    return [order_input, item_input]
+
+
 # ---------------------------------------------------------------------------
 # 1. InputSpec validation
 # ---------------------------------------------------------------------------
@@ -116,40 +131,40 @@ def spark():
 
 class TestInputSpecValidation:
     def test_valid_zero_one(self):
-        spec = InputSpec("a", ORDER_SCHEMA, min_count=0, max_count=1)
+        spec = InputSpec("a", min_count=0, max_count=1)
         assert spec.min_count == 0
         assert spec.max_count == 1
 
     def test_valid_one_many(self):
-        spec = InputSpec("a", ORDER_SCHEMA, min_count=1, max_count=None)
+        spec = InputSpec("a", min_count=1, max_count=None)
         assert spec.min_count == 1
         assert spec.max_count is None
 
     def test_valid_zero_many(self):
-        spec = InputSpec("a", ORDER_SCHEMA, min_count=0, max_count=None)
+        spec = InputSpec("a", min_count=0, max_count=None)
         assert spec.min_count == 0
 
     def test_invalid_min_count(self):
         with pytest.raises(ValueError, match="min_count"):
-            InputSpec("a", ORDER_SCHEMA, min_count=2)
+            InputSpec("a", min_count=2)
 
     def test_invalid_max_count_zero(self):
         with pytest.raises(ValueError, match="max_count"):
-            InputSpec("a", ORDER_SCHEMA, max_count=0)
+            InputSpec("a", max_count=0)
 
     def test_invalid_max_count_negative(self):
         with pytest.raises(ValueError, match="max_count"):
-            InputSpec("a", ORDER_SCHEMA, max_count=-1)
+            InputSpec("a", max_count=-1)
 
     def test_transform_stored(self):
         def fn(df):
             return df
 
-        spec = InputSpec("a", ORDER_SCHEMA, transform=fn)
+        spec = InputSpec("a", transform=fn)
         assert spec.transform is fn
 
     def test_defaults(self):
-        spec = InputSpec("a", ORDER_SCHEMA)
+        spec = InputSpec("a")
         assert spec.min_count == 0
         assert spec.max_count == 1
         assert spec.transform is None
@@ -159,14 +174,14 @@ class TestInputSpecValidation:
 
     def test_sub_key_cols_requires_max_count_none(self):
         with pytest.raises(ValueError, match="sub_key_cols"):
-            InputSpec("a", ORDER_SCHEMA, max_count=1, sub_key_cols=["customer"])
+            InputSpec("a", max_count=1, sub_key_cols=["customer"])
 
     def test_sub_key_cols_valid_with_max_count_none(self):
-        spec = InputSpec("a", ORDER_SCHEMA, max_count=None, sub_key_cols=["customer"])
+        spec = InputSpec("a", max_count=None, sub_key_cols=["customer"])
         assert spec.sub_key_cols == ["customer"]
 
     def test_order_cols_auto_builds_comparator(self):
-        spec = InputSpec("a", ORDER_SCHEMA, order_cols=["total"])
+        spec = InputSpec("a", order_cols=["total"])
         assert spec.comparator is not None
         # comparator should return True when first record has higher total
         assert spec.comparator({"total": 10}, {"total": 5}) is True
@@ -176,16 +191,8 @@ class TestInputSpecValidation:
         def custom(a, b):
             return False
 
-        spec = InputSpec("a", ORDER_SCHEMA, comparator=custom)
+        spec = InputSpec("a", comparator=custom)
         assert spec.comparator is custom
-
-    def test_schema_optional_defaults_none(self):
-        spec = InputSpec("a")
-        assert spec.schema is None
-
-    def test_schema_none_still_validates_other_fields(self):
-        with pytest.raises(ValueError, match="min_count"):
-            InputSpec("a", min_count=5)
 
 
 # ---------------------------------------------------------------------------
