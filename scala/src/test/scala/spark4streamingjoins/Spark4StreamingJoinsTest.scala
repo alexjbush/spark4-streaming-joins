@@ -115,7 +115,7 @@ class SchemaBuilderTest extends SparkTestSuite {
       StructField("order_id", StringType),
       StructField("customer", StringType)
     ))
-    val df = spark.createDataFrame(Seq.empty[Row], schema)
+    val df = spark.createDataFrame(Seq.empty[Row].asJava, schema)
     StreamInput(df, "order", minCount = 1, maxCount = Some(1))
   }
 
@@ -125,7 +125,7 @@ class SchemaBuilderTest extends SparkTestSuite {
       StructField("sku",      StringType),
       StructField("qty",      IntegerType)
     ))
-    val df = spark.createDataFrame(Seq.empty[Row], schema)
+    val df = spark.createDataFrame(Seq.empty[Row].asJava, schema)
     StreamInput(df, "item", minCount = 1, maxCount = None)
   }
 
@@ -150,8 +150,8 @@ class SchemaBuilderTest extends SparkTestSuite {
   test("buildFlatSchema prefixes colliding field names") {
     val s1 = StructType(Seq(StructField("order_id", StringType), StructField("ts", LongType)))
     val s2 = StructType(Seq(StructField("order_id", StringType), StructField("ts", LongType)))
-    val i1 = StreamInput(spark.createDataFrame(Seq.empty[Row], s1), "order")
-    val i2 = StreamInput(spark.createDataFrame(Seq.empty[Row], s2), "item")
+    val i1 = StreamInput(spark.createDataFrame(Seq.empty[Row].asJava, s1), "order")
+    val i2 = StreamInput(spark.createDataFrame(Seq.empty[Row].asJava, s2), "item")
     val schema = buildFlatSchema(Seq("order_id"), Seq(i1, i2))
     val names = schema.fields.map(_.name)
     names should contain("order_ts")
@@ -173,14 +173,16 @@ class SchemaBuilderTest extends SparkTestSuite {
 
 class DataFrameHelpersTest extends SparkTestSuite {
   test("tagStream adds _stream_type column") {
-    val df     = spark.createDataFrame(Seq(("O1", "Alice")), "_id string, name string")
+    val df     = spark.createDataFrame(Seq(Row("O1", "Alice")).asJava,
+                   StructType(Seq(StructField("_id", StringType), StructField("name", StringType))))
     val tagged = tagStream(df, "order")
     tagged.columns should contain("_stream_type")
     tagged.collect()(0).getAs[String]("_stream_type") shouldBe "order"
   }
 
   test("packToStruct collapses non-key columns") {
-    val df     = spark.createDataFrame(Seq(("O1", "Alice", 50.0)), "order_id string, customer string, total double")
+    val df     = spark.createDataFrame(Seq(Row("O1", "Alice", 50.0)).asJava,
+                   StructType(Seq(StructField("order_id", StringType), StructField("customer", StringType), StructField("total", DoubleType))))
     val packed = packToStruct(df, Seq("order_id"), "order_data")
     packed.columns should contain("order_id")
     packed.columns should contain("order_data")
@@ -189,7 +191,8 @@ class DataFrameHelpersTest extends SparkTestSuite {
   }
 
   test("packToVariant produces VariantType column") {
-    val df     = spark.createDataFrame(Seq(("O1", "Alice")), "order_id string, customer string")
+    val df     = spark.createDataFrame(Seq(Row("O1", "Alice")).asJava,
+                   StructType(Seq(StructField("order_id", StringType), StructField("customer", StringType))))
     val packed = packToVariant(df, Seq("order_id"), "order_data")
     packed.columns should contain("order_id")
     packed.columns should contain("order_data")
@@ -197,8 +200,10 @@ class DataFrameHelpersTest extends SparkTestSuite {
   }
 
   test("unionStreams unions two DataFrames with missing columns filled null") {
-    val df1 = tagStream(spark.createDataFrame(Seq(("O1", "Alice")), "id string, val string"), "t1")
-    val df2 = tagStream(spark.createDataFrame(Seq(("O2", 99)), "id string, num int"), "t2")
+    val df1 = tagStream(spark.createDataFrame(Seq(Row("O1", "Alice")).asJava,
+                 StructType(Seq(StructField("id", StringType), StructField("val", StringType)))), "t1")
+    val df2 = tagStream(spark.createDataFrame(Seq(Row("O2", 99)).asJava,
+                 StructType(Seq(StructField("id", StringType), StructField("num", IntegerType)))), "t2")
     val result = unionStreams(df1, df2)
     result.count() shouldBe 2
     result.columns should contain("val")
@@ -220,12 +225,12 @@ class OutputFormatterTest extends SparkTestSuite {
 
   private def orderInput: StreamInput = {
     val schema = StructType(Seq(StructField("order_id", StringType), StructField("customer", StringType)))
-    StreamInput(spark.createDataFrame(Seq.empty[Row], schema), "order", minCount = 1, maxCount = Some(1))
+    StreamInput(spark.createDataFrame(Seq.empty[Row].asJava, schema), "order", minCount = 1, maxCount = Some(1))
   }
 
   private def itemInput: StreamInput = {
     val schema = StructType(Seq(StructField("order_id", StringType), StructField("sku", StringType)))
-    StreamInput(spark.createDataFrame(Seq.empty[Row], schema), "item", minCount = 1, maxCount = None)
+    StreamInput(spark.createDataFrame(Seq.empty[Row].asJava, schema), "item", minCount = 1, maxCount = None)
   }
 
   test("makeStructOutput basic flat row") {
@@ -246,7 +251,7 @@ class OutputFormatterTest extends SparkTestSuite {
     val emit   = makeStructOutput(keyCols, inputs)
     val state  = Map("order" -> Seq(Map[String, Any]("customer" -> "Bob")), "item" -> Seq.empty[Map[String, Any]])
     val rows = emit(Map("order_id" -> "O1"), state).toSeq
-    rows.head.getAs[Any]("item") shouldBe null
+    rows.head.getAs[AnyRef]("item") shouldBe null
   }
 
   test("makeFlatOutput cartesian product") {
@@ -309,8 +314,8 @@ class StreamingIntegrationTest extends SparkTestSuite {
       StructField("order_id", StringType),
       StructField("sku",      StringType)
     ))
-    val ordersDf = spark.createDataFrame(Seq(("O1", "Alice"), ("O2", "Bob")), orderSchema)
-    val itemsDf  = spark.createDataFrame(Seq(("O1", "SKU-A"), ("O1", "SKU-B"), ("O2", "SKU-C")), itemSchema)
+    val ordersDf = spark.createDataFrame(Seq(Row("O1", "Alice"), Row("O2", "Bob")).asJava, orderSchema)
+    val itemsDf  = spark.createDataFrame(Seq(Row("O1", "SKU-A"), Row("O1", "SKU-B"), Row("O2", "SKU-C")).asJava, itemSchema)
 
     val inputs = Seq(
       StreamInput(ordersDf, "order", minCount = 1, maxCount = Some(1)),
@@ -342,8 +347,8 @@ class StreamingIntegrationTest extends SparkTestSuite {
       StructField("order_id", StringType),
       StructField("sku",      StringType)
     ))
-    val ordersDf = spark.createDataFrame(Seq(("O1", "EU")), orderSchema)
-    val itemsDf  = spark.createDataFrame(Seq(("O1", "X"), ("O1", "Y")), itemSchema)
+    val ordersDf = spark.createDataFrame(Seq(Row("O1", "EU")).asJava, orderSchema)
+    val itemsDf  = spark.createDataFrame(Seq(Row("O1", "X"), Row("O1", "Y")).asJava, itemSchema)
 
     val inputs = Seq(
       StreamInput(ordersDf, "order", minCount = 1, maxCount = Some(1)),
@@ -370,8 +375,8 @@ class StreamingIntegrationTest extends SparkTestSuite {
       StructField("order_id", StringType),
       StructField("sku",      StringType)
     ))
-    val ordersDf = spark.createDataFrame(Seq(("O1", "Alice")), orderSchema)
-    val itemsDf  = spark.createDataFrame(Seq(("O1", "SKU1")), itemSchema)
+    val ordersDf = spark.createDataFrame(Seq(Row("O1", "Alice")).asJava, orderSchema)
+    val itemsDf  = spark.createDataFrame(Seq(Row("O1", "SKU1")).asJava, itemSchema)
 
     val inputs = Seq(
       StreamInput(ordersDf, "order", minCount = 1, maxCount = Some(1)),
@@ -397,8 +402,8 @@ class StreamingIntegrationTest extends SparkTestSuite {
       StructField("order_id", StringType),
       StructField("tag",      StringType)
     ))
-    val ordersDf = spark.createDataFrame(Seq(("O1", "Alice")), orderSchema)
-    val metaDf   = spark.createDataFrame(Seq.empty[Row], metaSchema)  // no metadata
+    val ordersDf = spark.createDataFrame(Seq(Row("O1", "Alice")).asJava, orderSchema)
+    val metaDf   = spark.createDataFrame(Seq.empty[Row].asJava, metaSchema)  // no metadata
 
     val inputs = Seq(
       StreamInput(ordersDf, "order",    minCount = 1, maxCount = Some(1)),
@@ -413,7 +418,7 @@ class StreamingIntegrationTest extends SparkTestSuite {
       "test_optional_null"
     )
     collected.length shouldBe 1
-    collected.head.getAs[Any]("metadata") shouldBe null
+    collected.head.getAs[AnyRef]("metadata") shouldBe null
   }
 
   test("sub_key_cols deduplication: keeps latest version per item_id") {
@@ -427,9 +432,9 @@ class StreamingIntegrationTest extends SparkTestSuite {
       StructField("version",  IntegerType),
       StructField("qty",      IntegerType)
     ))
-    val ordersDf = spark.createDataFrame(Seq(("O1", "Alice")), orderSchema)
+    val ordersDf = spark.createDataFrame(Seq(Row("O1", "Alice")).asJava, orderSchema)
     val itemsDf  = spark.createDataFrame(
-      Seq(("O1", "I1", 1, 10), ("O1", "I1", 2, 20), ("O1", "I2", 1, 5)),
+      Seq(Row("O1", "I1", 1, 10), Row("O1", "I1", 2, 20), Row("O1", "I2", 1, 5)).asJava,
       itemSchema
     )
     val inputs = Seq(
@@ -462,9 +467,9 @@ class StreamingIntegrationTest extends SparkTestSuite {
       StructField("order_id", StringType),
       StructField("sku",      StringType)
     ))
-    val orders1Df = spark.createDataFrame(Seq(("O1", 10, 100.0)), orderSchema)
-    val orders2Df = spark.createDataFrame(Seq(("O1", 5, 50.0)), orderSchema)  // older
-    val itemsDf   = spark.createDataFrame(Seq(("O1", "A")), itemSchema)
+    val orders1Df = spark.createDataFrame(Seq(Row("O1", 10, 100.0)).asJava, orderSchema)
+    val orders2Df = spark.createDataFrame(Seq(Row("O1", 5, 50.0)).asJava, orderSchema)  // older
+    val itemsDf   = spark.createDataFrame(Seq(Row("O1", "A")).asJava, itemSchema)
 
     val inputs = Seq(
       StreamInput(orders1Df, "order", minCount = 1, maxCount = Some(1), orderCols = Some(Seq("version"))),
@@ -507,8 +512,8 @@ class StreamingIntegrationTest extends SparkTestSuite {
       StructField("order_id", StringType),
       StructField("sku",      StringType)
     ))
-    val ordersDf = spark.createDataFrame(Seq(("O1", "Alice")), orderSchema)
-    val itemsDf  = spark.createDataFrame(Seq(("O1", "A"), ("O1", "B")), itemSchema)
+    val ordersDf = spark.createDataFrame(Seq(Row("O1", "Alice")).asJava, orderSchema)
+    val itemsDf  = spark.createDataFrame(Seq(Row("O1", "A"), Row("O1", "B")).asJava, itemSchema)
 
     val tmpDir  = Files.createTempDirectory("spark4-test-hl").toFile
     tmpDir.deleteOnExit()
@@ -550,8 +555,8 @@ class StreamingIntegrationTest extends SparkTestSuite {
     def renameTotal(df: org.apache.spark.sql.DataFrame) =
       df.withColumnRenamed("raw_total", "total").select("order_id", "total")
 
-    val ordersDf = spark.createDataFrame(Seq(("O1", 75.0)), orderSchema)
-    val itemsDf  = spark.createDataFrame(Seq(("O1", "S1")), itemSchema)
+    val ordersDf = spark.createDataFrame(Seq(Row("O1", 75.0)).asJava, orderSchema)
+    val itemsDf  = spark.createDataFrame(Seq(Row("O1", "S1")).asJava, itemSchema)
 
     val inputs = Seq(
       StreamInput(ordersDf, "order", minCount = 1, maxCount = Some(1), transform = Some(renameTotal)),
