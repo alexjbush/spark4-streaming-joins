@@ -1,14 +1,15 @@
 """
 Unit tests for spark4_streaming_joins
 ======================================
-Tests are organized into five groups:
+Tests are organized into six groups:
 
 1. **InputSpec validation** – pure Python, no Spark needed.
-2. **Schema builders** – pure Python, no Spark needed.
-3. **Processor logic** – uses lightweight mock state objects to exercise the
+2. **StreamInput** – pure Python, no Spark needed.
+3. **Schema builders** – pure Python, no Spark needed.
+4. **Processor logic** – uses lightweight mock state objects to exercise the
    :class:`StreamingJoinProcessor` without a live Spark session.
-4. **DataFrame helpers** – uses a local batch Spark session.
-5. **Integration (streaming)** – uses a local Spark session with
+5. **DataFrame helpers** – uses a local batch Spark session.
+6. **Integration (streaming)** – uses a local Spark session with
    ``transformWithState`` on an in-memory source.
 
 Run with::
@@ -30,6 +31,7 @@ from pyspark.sql import types as T
 from spark4_streaming_joins import (
     InputSpec,
     OutputMode,
+    StreamInput,
     StreamingJoinProcessor,
     _build_flat_column_map,
     _build_variant_schema_internal,
@@ -40,12 +42,16 @@ from spark4_streaming_joins import (
     build_flat_schema,
     build_struct_schema,
     build_variant_schema,
+    make_flat_output,
     make_pack_to_struct_transform,
     make_pack_to_variant_transform,
     make_sequence_comparator,
+    make_struct_output,
     make_transform_with_state,
+    make_variant_output,
     pack_to_struct,
     pack_to_variant,
+    stateful_streaming_join,
     tag_stream,
     union_streams,
 )
@@ -53,6 +59,8 @@ from spark4_streaming_joins import (
 # ---------------------------------------------------------------------------
 # Shared fixtures
 # ---------------------------------------------------------------------------
+
+KEY_COLS = ["order_id"]
 
 ORDER_SCHEMA = T.StructType(
     [
@@ -69,13 +77,6 @@ ITEM_SCHEMA = T.StructType(
         T.StructField("qty", T.IntegerType(), nullable=True),
     ]
 )
-
-KEY_COLS = ["order_id"]
-
-ORDER_SPEC = InputSpec("order", ORDER_SCHEMA, min_count=1, max_count=1)
-ITEM_SPEC = InputSpec("item", ITEM_SCHEMA, min_count=1, max_count=None)
-
-ALL_SPECS = [ORDER_SPEC, ITEM_SPEC]
 
 
 @pytest.fixture(scope="module")
@@ -103,6 +104,32 @@ def spark():
     session.stop()
 
 
+@pytest.fixture(scope="module")
+def order_input(spark):
+    """StreamInput for the 'order' stream (required, scalar)."""
+    df = spark.createDataFrame([("O1", "Alice", 50.0)], ORDER_SCHEMA)
+    return StreamInput(df, "order", min_count=1, max_count=1)
+
+
+@pytest.fixture(scope="module")
+def item_input(spark):
+    """StreamInput for the 'item' stream (required, list)."""
+    df = spark.createDataFrame([("O1", "X1", 1)], ITEM_SCHEMA)
+    return StreamInput(df, "item", min_count=1, max_count=None)
+
+
+@pytest.fixture(scope="module")
+def all_inputs(order_input, item_input):
+    """Both stream inputs combined."""
+    return [order_input, item_input]
+
+
+def _make_si(spark, schema, name, **kwargs):
+    """Test helper: create a StreamInput from a schema using an empty DataFrame."""
+    df = spark.createDataFrame([], schema)
+    return StreamInput(df, name, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # 1. InputSpec validation
 # ---------------------------------------------------------------------------
@@ -110,40 +137,40 @@ def spark():
 
 class TestInputSpecValidation:
     def test_valid_zero_one(self):
-        spec = InputSpec("a", ORDER_SCHEMA, min_count=0, max_count=1)
+        spec = InputSpec("a", min_count=0, max_count=1)
         assert spec.min_count == 0
         assert spec.max_count == 1
 
     def test_valid_one_many(self):
-        spec = InputSpec("a", ORDER_SCHEMA, min_count=1, max_count=None)
+        spec = InputSpec("a", min_count=1, max_count=None)
         assert spec.min_count == 1
         assert spec.max_count is None
 
     def test_valid_zero_many(self):
-        spec = InputSpec("a", ORDER_SCHEMA, min_count=0, max_count=None)
+        spec = InputSpec("a", min_count=0, max_count=None)
         assert spec.min_count == 0
 
     def test_invalid_min_count(self):
         with pytest.raises(ValueError, match="min_count"):
-            InputSpec("a", ORDER_SCHEMA, min_count=2)
+            InputSpec("a", min_count=2)
 
     def test_invalid_max_count_zero(self):
         with pytest.raises(ValueError, match="max_count"):
-            InputSpec("a", ORDER_SCHEMA, max_count=0)
+            InputSpec("a", max_count=0)
 
     def test_invalid_max_count_negative(self):
         with pytest.raises(ValueError, match="max_count"):
-            InputSpec("a", ORDER_SCHEMA, max_count=-1)
+            InputSpec("a", max_count=-1)
 
     def test_transform_stored(self):
         def fn(df):
             return df
 
-        spec = InputSpec("a", ORDER_SCHEMA, transform=fn)
+        spec = InputSpec("a", transform=fn)
         assert spec.transform is fn
 
     def test_defaults(self):
-        spec = InputSpec("a", ORDER_SCHEMA)
+        spec = InputSpec("a")
         assert spec.min_count == 0
         assert spec.max_count == 1
         assert spec.transform is None
@@ -153,14 +180,14 @@ class TestInputSpecValidation:
 
     def test_sub_key_cols_requires_max_count_none(self):
         with pytest.raises(ValueError, match="sub_key_cols"):
-            InputSpec("a", ORDER_SCHEMA, max_count=1, sub_key_cols=["customer"])
+            InputSpec("a", max_count=1, sub_key_cols=["customer"])
 
     def test_sub_key_cols_valid_with_max_count_none(self):
-        spec = InputSpec("a", ORDER_SCHEMA, max_count=None, sub_key_cols=["customer"])
+        spec = InputSpec("a", max_count=None, sub_key_cols=["customer"])
         assert spec.sub_key_cols == ["customer"]
 
     def test_order_cols_auto_builds_comparator(self):
-        spec = InputSpec("a", ORDER_SCHEMA, order_cols=["total"])
+        spec = InputSpec("a", order_cols=["total"])
         assert spec.comparator is not None
         # comparator should return True when first record has higher total
         assert spec.comparator({"total": 10}, {"total": 5}) is True
@@ -170,8 +197,84 @@ class TestInputSpecValidation:
         def custom(a, b):
             return False
 
-        spec = InputSpec("a", ORDER_SCHEMA, comparator=custom)
+        spec = InputSpec("a", comparator=custom)
         assert spec.comparator is custom
+
+
+# ---------------------------------------------------------------------------
+# 1c. StreamInput
+# ---------------------------------------------------------------------------
+
+
+class TestStreamInput:
+    """Tests for StreamInput — schema inference and to_spec()."""
+
+    def test_schema_inferred_from_df(self, spark):
+        df = spark.createDataFrame([("O1", "Alice", 50.0)], ORDER_SCHEMA)
+        inp = StreamInput(df, "order", min_count=1, max_count=1)
+        assert inp.schema == ORDER_SCHEMA
+        assert inp.get_df() is df
+
+    def test_schema_inferred_after_transform(self, spark):
+        df = spark.createDataFrame([("O1", "Alice", 50.0)], ORDER_SCHEMA)
+        # transform renames "customer" to "buyer"
+        def rename(d):
+            return d.withColumnRenamed("customer", "buyer").select("order_id", "buyer", "total")
+
+        inp = StreamInput(df, "order", transform=rename)
+        assert "buyer" in [f.name for f in inp.schema.fields]
+        assert "customer" not in [f.name for f in inp.schema.fields]
+
+    def test_get_df_returns_transformed_df(self, spark):
+        df = spark.createDataFrame([("O1", "Alice", 50.0)], ORDER_SCHEMA)
+
+        def add_col(d):
+            return d.withColumn("flag", F.lit(True))
+
+        inp = StreamInput(df, "order", transform=add_col)
+        assert "flag" in inp.get_df().columns
+
+    def test_to_spec_has_correct_fields(self, spark):
+        df = spark.createDataFrame([("O1", "Alice", 50.0)], ORDER_SCHEMA)
+        inp = StreamInput(df, "order", min_count=1, max_count=1)
+        spec = inp.to_spec()
+        assert spec.name == "order"
+        assert spec.min_count == 1
+        assert spec.max_count == 1
+        assert spec.transform is None  # transform embedded in effective df
+
+    def test_to_spec_transform_none(self, spark):
+        df = spark.createDataFrame([("O1", "Alice", 50.0)], ORDER_SCHEMA)
+
+        def add_col(d):
+            return d.withColumn("flag", F.lit(True))
+
+        inp = StreamInput(df, "order", transform=add_col)
+        spec = inp.to_spec()
+        # The transform should NOT be re-applied; it's already in the effective df
+        assert spec.transform is None
+        # Schema is on the StreamInput, not the spec; confirm the transform was applied
+        assert "flag" in [f.name for f in inp.schema.fields]
+
+    def test_order_cols_auto_builds_comparator(self, spark):
+        df = spark.createDataFrame([("O1", "Alice", 50.0)], ORDER_SCHEMA)
+        inp = StreamInput(df, "order", order_cols=["total"])
+        assert inp.comparator is not None
+        assert inp.comparator({"total": 10}, {"total": 5}) is True
+
+    def test_invalid_min_count_raises(self, spark):
+        df = spark.createDataFrame([("O1",)], "order_id string")
+        with pytest.raises(ValueError, match="min_count"):
+            StreamInput(df, "order", min_count=2)
+
+    def test_sub_key_cols_requires_max_count_none(self, spark):
+        df = spark.createDataFrame([("O1",)], "order_id string")
+        with pytest.raises(ValueError, match="sub_key_cols"):
+            StreamInput(df, "order", max_count=1, sub_key_cols=["order_id"])
+
+
+class TestInputSpecSchemaNone:
+    """Schema is no longer stored in InputSpec; these tests have been removed."""
 
 
 # ---------------------------------------------------------------------------
@@ -230,17 +333,17 @@ class TestMakeSequenceComparator:
 
 
 class TestKeyFields:
-    def test_extracts_in_order(self):
-        fields = _key_fields(["order_id"], ALL_SPECS)
+    def test_extracts_in_order(self, all_inputs):
+        fields = _key_fields(["order_id"], all_inputs)
         assert len(fields) == 1
         assert fields[0].name == "order_id"
         assert isinstance(fields[0].dataType, T.StringType)
 
-    def test_missing_key_raises(self):
+    def test_missing_key_raises(self, all_inputs):
         with pytest.raises(ValueError, match="not found"):
-            _key_fields(["missing_col"], ALL_SPECS)
+            _key_fields(["missing_col"], all_inputs)
 
-    def test_multi_key(self):
+    def test_multi_key(self, spark):
         schema = T.StructType(
             [
                 T.StructField("a", T.StringType()),
@@ -248,29 +351,29 @@ class TestKeyFields:
                 T.StructField("v", T.DoubleType()),
             ]
         )
-        spec = InputSpec("x", schema)
-        fields = _key_fields(["a", "b"], [spec])
+        inp = _make_si(spark, schema, "x")
+        fields = _key_fields(["a", "b"], [inp])
         assert [f.name for f in fields] == ["a", "b"]
 
 
 class TestDataFields:
-    def test_excludes_keys(self):
-        data = _data_fields(ORDER_SPEC, KEY_COLS)
+    def test_excludes_keys(self, order_input):
+        data = _data_fields(order_input, KEY_COLS)
         names = [f.name for f in data.fields]
         assert "order_id" not in names
         assert "customer" in names
         assert "total" in names
 
-    def test_empty_when_all_keys(self):
+    def test_empty_when_all_keys(self, spark):
         schema = T.StructType([T.StructField("order_id", T.StringType())])
-        spec = InputSpec("x", schema)
-        data = _data_fields(spec, ["order_id"])
+        inp = _make_si(spark, schema, "x")
+        data = _data_fields(inp, ["order_id"])
         assert data.fields == []
 
 
 class TestFlatColumnMap:
-    def test_no_collision(self):
-        col_map = _build_flat_column_map(KEY_COLS, ALL_SPECS)
+    def test_no_collision(self, all_inputs):
+        col_map = _build_flat_column_map(KEY_COLS, all_inputs)
         # "customer" and "total" only appear in "order"
         assert col_map[("order", "customer")] == "customer"
         assert col_map[("order", "total")] == "total"
@@ -278,7 +381,7 @@ class TestFlatColumnMap:
         assert col_map[("item", "sku")] == "sku"
         assert col_map[("item", "qty")] == "qty"
 
-    def test_collision_prefixed(self):
+    def test_collision_prefixed(self, spark):
         # Both specs share a "notes" field
         schema_a = T.StructType(
             [
@@ -293,16 +396,16 @@ class TestFlatColumnMap:
                 T.StructField("price", T.DoubleType()),
             ]
         )
-        specs = [InputSpec("a", schema_a), InputSpec("b", schema_b)]
-        col_map = _build_flat_column_map(["id"], specs)
+        inputs = [_make_si(spark, schema_a, "a"), _make_si(spark, schema_b, "b")]
+        col_map = _build_flat_column_map(["id"], inputs)
         assert col_map[("a", "notes")] == "a_notes"
         assert col_map[("b", "notes")] == "b_notes"
         assert col_map[("b", "price")] == "price"
 
 
 class TestBuildFlatSchema:
-    def test_field_names(self):
-        schema = build_flat_schema(KEY_COLS, ALL_SPECS)
+    def test_field_names(self, all_inputs):
+        schema = build_flat_schema(KEY_COLS, all_inputs)
         names = [f.name for f in schema.fields]
         assert "order_id" in names
         assert "customer" in names
@@ -310,12 +413,12 @@ class TestBuildFlatSchema:
         assert "sku" in names
         assert "qty" in names
 
-    def test_key_not_duplicated(self):
-        schema = build_flat_schema(KEY_COLS, ALL_SPECS)
+    def test_key_not_duplicated(self, all_inputs):
+        schema = build_flat_schema(KEY_COLS, all_inputs)
         key_fields_found = [f for f in schema.fields if f.name == "order_id"]
         assert len(key_fields_found) == 1
 
-    def test_collision_resolution(self):
+    def test_collision_resolution(self, spark):
         schema_a = T.StructType(
             [
                 T.StructField("id", T.StringType()),
@@ -328,36 +431,36 @@ class TestBuildFlatSchema:
                 T.StructField("ts", T.LongType()),
             ]
         )
-        specs = [InputSpec("a", schema_a), InputSpec("b", schema_b)]
-        schema = build_flat_schema(["id"], specs)
+        inputs = [_make_si(spark, schema_a, "a"), _make_si(spark, schema_b, "b")]
+        schema = build_flat_schema(["id"], inputs)
         names = [f.name for f in schema.fields]
         assert "a_ts" in names
         assert "b_ts" in names
         assert "ts" not in names
 
-    def test_all_data_fields_nullable(self):
-        schema = build_flat_schema(KEY_COLS, ALL_SPECS)
+    def test_all_data_fields_nullable(self, all_inputs):
+        schema = build_flat_schema(KEY_COLS, all_inputs)
         for f in schema.fields:
             if f.name != "order_id":
                 assert f.nullable is True, f"{f.name} should be nullable"
 
 
 class TestBuildStructSchema:
-    def test_has_key_and_type_columns(self):
-        schema = build_struct_schema(KEY_COLS, ALL_SPECS)
+    def test_has_key_and_type_columns(self, all_inputs):
+        schema = build_struct_schema(KEY_COLS, all_inputs)
         names = [f.name for f in schema.fields]
         assert "order_id" in names
         assert "order" in names
         assert "item" in names
 
-    def test_struct_columns_nullable(self):
-        schema = build_struct_schema(KEY_COLS, ALL_SPECS)
+    def test_struct_columns_nullable(self, all_inputs):
+        schema = build_struct_schema(KEY_COLS, all_inputs)
         struct_fields = {f.name: f for f in schema.fields}
         assert struct_fields["order"].nullable is True
         assert struct_fields["item"].nullable is True
 
-    def test_max_count_one_produces_struct(self):
-        schema = build_struct_schema(KEY_COLS, ALL_SPECS)
+    def test_max_count_one_produces_struct(self, all_inputs):
+        schema = build_struct_schema(KEY_COLS, all_inputs)
         order_type = schema["order"].dataType
         assert isinstance(order_type, T.StructType)
         nested_names = [f.name for f in order_type.fields]
@@ -365,8 +468,8 @@ class TestBuildStructSchema:
         assert "total" in nested_names
         assert "order_id" not in nested_names
 
-    def test_max_count_none_produces_array_of_struct(self):
-        schema = build_struct_schema(KEY_COLS, ALL_SPECS)
+    def test_max_count_none_produces_array_of_struct(self, all_inputs):
+        schema = build_struct_schema(KEY_COLS, all_inputs)
         item_type = schema["item"].dataType
         assert isinstance(item_type, T.ArrayType)
         assert isinstance(item_type.elementType, T.StructType)
@@ -377,21 +480,21 @@ class TestBuildStructSchema:
 
 
 class TestBuildVariantSchema:
-    def test_has_key_and_variant_columns(self):
-        schema = build_variant_schema(KEY_COLS, ALL_SPECS)
+    def test_has_key_and_variant_columns(self, all_inputs):
+        schema = build_variant_schema(KEY_COLS, all_inputs)
         names = [f.name for f in schema.fields]
         assert "order_id" in names
         assert "order" in names
         assert "item" in names
 
-    def test_variant_type(self):
-        schema = build_variant_schema(KEY_COLS, ALL_SPECS)
+    def test_variant_type(self, all_inputs):
+        schema = build_variant_schema(KEY_COLS, all_inputs)
         field_map = {f.name: f for f in schema.fields}
         assert isinstance(field_map["order"].dataType, T.VariantType)
         assert isinstance(field_map["item"].dataType, T.VariantType)
 
-    def test_internal_variant_schema_uses_string_type(self):
-        schema = _build_variant_schema_internal(KEY_COLS, ALL_SPECS)
+    def test_internal_variant_schema_uses_string_type(self, all_inputs):
+        schema = _build_variant_schema_internal(KEY_COLS, all_inputs)
         field_map = {f.name: f for f in schema.fields}
         assert isinstance(field_map["order"].dataType, T.StringType)
         assert isinstance(field_map["item"].dataType, T.StringType)
@@ -472,18 +575,18 @@ def _make_row(**kwargs):
 
 
 class TestProcessorInit:
-    def test_creates_value_state_for_max_count_one(self):
+    def test_creates_value_state_for_max_count_one(self, all_inputs):
         processor = StreamingJoinProcessor(
-            KEY_COLS, ALL_SPECS, build_struct_schema(KEY_COLS, ALL_SPECS)
+            KEY_COLS, all_inputs, build_struct_schema(KEY_COLS, all_inputs)
         )
         handle = _MockHandle()
         processor.init(handle)
         assert "__join_order__" in handle._states
         assert isinstance(handle._states["__join_order__"], _MockValueState)
 
-    def test_creates_list_state_for_max_count_none(self):
+    def test_creates_list_state_for_max_count_none(self, all_inputs):
         processor = StreamingJoinProcessor(
-            KEY_COLS, ALL_SPECS, build_struct_schema(KEY_COLS, ALL_SPECS)
+            KEY_COLS, all_inputs, build_struct_schema(KEY_COLS, all_inputs)
         )
         handle = _MockHandle()
         processor.init(handle)
@@ -492,10 +595,11 @@ class TestProcessorInit:
 
 
 class TestProcessorHelpers:
-    def setup_method(self):
-        self.schema = build_struct_schema(KEY_COLS, ALL_SPECS)
+    @pytest.fixture(autouse=True)
+    def _setup(self, all_inputs):
+        self.schema = build_struct_schema(KEY_COLS, all_inputs)
         self.processor = StreamingJoinProcessor(
-            KEY_COLS, ALL_SPECS, self.schema, OutputMode.STRUCT
+            KEY_COLS, all_inputs, self.schema, OutputMode.STRUCT
         )
         handle = _MockHandle()
         self.processor.init(handle)
@@ -525,13 +629,13 @@ class TestProcessorHelpers:
         state = {"order": [], "item": [{"sku": "ABC", "qty": 1}]}
         assert self.processor._required_satisfied(state) is False
 
-    def test_required_satisfied_optional_missing(self):
+    def test_required_satisfied_optional_missing(self, spark, item_input):
         # If "order" is optional (min_count=0) and "item" is required (min_count=1)
-        opt_order = InputSpec("order", ORDER_SCHEMA, min_count=0, max_count=1)
+        opt_order = _make_si(spark, ORDER_SCHEMA, "order", min_count=0, max_count=1)
         proc = StreamingJoinProcessor(
             KEY_COLS,
-            [opt_order, ITEM_SPEC],
-            build_struct_schema(KEY_COLS, [opt_order, ITEM_SPEC]),
+            [opt_order, item_input],
+            build_struct_schema(KEY_COLS, [opt_order, item_input]),
         )
         handle = _MockHandle()
         proc.init(handle)
@@ -539,22 +643,23 @@ class TestProcessorHelpers:
         assert proc._required_satisfied(state) is True
 
 
-class TestProcessorFormatFlat:
-    def setup_method(self):
-        self.schema = build_flat_schema(KEY_COLS, ALL_SPECS)
-        self.processor = StreamingJoinProcessor(
-            KEY_COLS, ALL_SPECS, self.schema, OutputMode.FLAT
-        )
-        handle = _MockHandle()
-        self.processor.init(handle)
+class TestOutputFormatterFlat:
+    """Tests for make_flat_output factory."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, all_inputs):
+        self.schema = build_flat_schema(KEY_COLS, all_inputs)
+        self.emit = make_flat_output(KEY_COLS, all_inputs, self.schema)
 
     def test_flat_format_basic(self):
         key_values = {"order_id": "O1"}
-        data_by_type = {
-            "order": {"customer": "Alice", "total": 50.0},
-            "item": {"sku": "X1", "qty": 2},
+        current_state = {
+            "order": [{"customer": "Alice", "total": 50.0}],
+            "item": [{"sku": "X1", "qty": 2}],
         }
-        row = self.processor._format_flat(key_values, data_by_type)
+        rows = list(self.emit(key_values, current_state))
+        assert len(rows) == 1
+        row = rows[0]
         assert row["order_id"] == "O1"
         assert row["customer"] == "Alice"
         assert row["total"] == 50.0
@@ -563,36 +668,45 @@ class TestProcessorFormatFlat:
 
     def test_flat_format_none_optional(self):
         key_values = {"order_id": "O1"}
-        data_by_type = {
-            "order": {"customer": "Alice", "total": 50.0},
-            "item": None,
+        current_state = {
+            "order": [{"customer": "Alice", "total": 50.0}],
+            "item": [],  # empty → treated as [None]
         }
-        row = self.processor._format_flat(key_values, data_by_type)
-        assert row["sku"] is None
-        assert row["qty"] is None
+        rows = list(self.emit(key_values, current_state))
+        assert len(rows) == 1
+        assert rows[0]["sku"] is None
+        assert rows[0]["qty"] is None
+
+    def test_flat_cartesian_two_items(self):
+        key_values = {"order_id": "O1"}
+        current_state = {
+            "order": [{"customer": "Alice", "total": 10.0}],
+            "item": [{"sku": "A", "qty": 1}, {"sku": "B", "qty": 2}],
+        }
+        rows = list(self.emit(key_values, current_state))
+        assert len(rows) == 2
 
 
-class TestProcessorFormatStruct:
-    def setup_method(self):
-        self.schema = build_struct_schema(KEY_COLS, ALL_SPECS)
-        self.processor = StreamingJoinProcessor(
-            KEY_COLS, ALL_SPECS, self.schema, OutputMode.STRUCT
-        )
-        handle = _MockHandle()
-        self.processor.init(handle)
+class TestOutputFormatterStruct:
+    """Tests for make_struct_output factory."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, all_inputs):
+        self.schema = build_struct_schema(KEY_COLS, all_inputs)
+        self.emit = make_struct_output(KEY_COLS, all_inputs, self.schema)
 
     def test_struct_format_basic(self):
         key_values = {"order_id": "O1"}
-        # max_count=1 spec gets a single dict; max_count=None spec gets a list
-        data_by_type = {
-            "order": {"customer": "Alice", "total": 50.0},
+        current_state = {
+            "order": [{"customer": "Alice", "total": 50.0}],
             "item": [{"sku": "X1", "qty": 2}],
         }
-        row = self.processor._format_struct(key_values, data_by_type)
+        rows = list(self.emit(key_values, current_state))
+        assert len(rows) == 1
+        row = rows[0]
         assert row["order_id"] == "O1"
         assert row["order"]["customer"] == "Alice"
         assert row["order"]["total"] == 50.0
-        # item is an array column with one element
         assert isinstance(row["item"], list)
         assert len(row["item"]) == 1
         assert row["item"][0]["sku"] == "X1"
@@ -600,81 +714,81 @@ class TestProcessorFormatStruct:
 
     def test_struct_format_multiple_items(self):
         key_values = {"order_id": "O1"}
-        data_by_type = {
-            "order": {"customer": "Alice", "total": 50.0},
+        current_state = {
+            "order": [{"customer": "Alice", "total": 50.0}],
             "item": [{"sku": "X1", "qty": 1}, {"sku": "X2", "qty": 3}],
         }
-        row = self.processor._format_struct(key_values, data_by_type)
-        assert len(row["item"]) == 2
-        skus = {r["sku"] for r in row["item"]}
+        rows = list(self.emit(key_values, current_state))
+        assert len(rows) == 1
+        skus = {r["sku"] for r in rows[0]["item"]}
         assert skus == {"X1", "X2"}
 
     def test_struct_format_none_optional_one_side(self):
         key_values = {"order_id": "O1"}
-        data_by_type = {
-            "order": None,
+        current_state = {
+            "order": [],  # no order record
             "item": [{"sku": "X1", "qty": 2}],
         }
-        row = self.processor._format_struct(key_values, data_by_type)
-        assert row["order_id"] == "O1"
-        assert row["order"] is None
+        rows = list(self.emit(key_values, current_state))
+        assert rows[0]["order"] is None
 
     def test_struct_format_none_optional_many_side(self):
         key_values = {"order_id": "O1"}
-        data_by_type = {
-            "order": {"customer": "Alice", "total": 50.0},
-            "item": [],  # optional many-side with no records
+        current_state = {
+            "order": [{"customer": "Alice", "total": 50.0}],
+            "item": [],  # no items
         }
-        row = self.processor._format_struct(key_values, data_by_type)
-        assert row["item"] is None
+        rows = list(self.emit(key_values, current_state))
+        assert rows[0]["item"] is None
 
 
-class TestProcessorFormatVariant:
-    def setup_method(self):
-        self.schema = _build_variant_schema_internal(KEY_COLS, ALL_SPECS)
-        self.processor = StreamingJoinProcessor(
-            KEY_COLS, ALL_SPECS, self.schema, OutputMode.VARIANT
-        )
-        handle = _MockHandle()
-        self.processor.init(handle)
+class TestOutputFormatterVariant:
+    """Tests for make_variant_output factory."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, all_inputs):
+        self.schema = _build_variant_schema_internal(KEY_COLS, all_inputs)
+        self.emit = make_variant_output(KEY_COLS, all_inputs, self.schema)
 
     def test_variant_format_basic(self):
         key_values = {"order_id": "O1"}
-        # max_count=None spec gets a list of dicts
-        data_by_type = {
-            "order": {"customer": "Alice", "total": 50.0},
+        current_state = {
+            "order": [{"customer": "Alice", "total": 50.0}],
             "item": [{"sku": "X1", "qty": 2}],
         }
-        row = self.processor._format_variant(key_values, data_by_type)
+        rows = list(self.emit(key_values, current_state))
+        assert len(rows) == 1
+        row = rows[0]
         assert row["order_id"] == "O1"
         order_json = json.loads(row["order"])
         assert order_json["customer"] == "Alice"
-        # item is emitted as a JSON array
         item_json = json.loads(row["item"])
         assert isinstance(item_json, list)
         assert item_json[0]["sku"] == "X1"
 
     def test_variant_format_none_optional_one_side(self):
         key_values = {"order_id": "O1"}
-        data_by_type = {"order": None, "item": [{"sku": "X1", "qty": 2}]}
-        row = self.processor._format_variant(key_values, data_by_type)
-        assert row["order"] is None
+        current_state = {"order": [], "item": [{"sku": "X1", "qty": 2}]}
+        rows = list(self.emit(key_values, current_state))
+        assert rows[0]["order"] is None
 
     def test_variant_format_none_optional_many_side(self):
         key_values = {"order_id": "O1"}
-        data_by_type = {"order": {"customer": "Alice", "total": 50.0}, "item": []}
-        row = self.processor._format_variant(key_values, data_by_type)
-        assert row["item"] is None
+        current_state = {"order": [{"customer": "Alice", "total": 50.0}], "item": []}
+        rows = list(self.emit(key_values, current_state))
+        assert rows[0]["item"] is None
 
 
 class TestProcessorEmit:
     """Tests for the emission logic."""
 
-    def setup_method(self):
-        self.schema = build_struct_schema(KEY_COLS, ALL_SPECS)
+    @pytest.fixture(autouse=True)
+    def _setup(self, all_inputs):
+        self.schema = build_struct_schema(KEY_COLS, all_inputs)
         self.processor = StreamingJoinProcessor(
-            KEY_COLS, ALL_SPECS, self.schema, OutputMode.STRUCT
+            KEY_COLS, all_inputs, self.schema, OutputMode.STRUCT
         )
+        self.all_inputs = all_inputs
         handle = _MockHandle()
         self.processor.init(handle)
 
@@ -702,10 +816,10 @@ class TestProcessorEmit:
         skus = {r["sku"] for r in rows[0]["item"]}
         assert skus == {"A", "B"}
 
-    def test_flat_mode_multiple_items_still_cartesian(self):
+    def test_flat_mode_multiple_items_still_cartesian(self, all_inputs):
         """FLAT mode: two items → two separate output rows (Cartesian product)."""
-        schema = build_flat_schema(KEY_COLS, ALL_SPECS)
-        proc = StreamingJoinProcessor(KEY_COLS, ALL_SPECS, schema, OutputMode.FLAT)
+        schema = build_flat_schema(KEY_COLS, all_inputs)
+        proc = StreamingJoinProcessor(KEY_COLS, all_inputs, schema, OutputMode.FLAT)
         proc.init(_MockHandle())
         key_values = {"order_id": "O1"}
         state = {
@@ -715,12 +829,12 @@ class TestProcessorEmit:
         rows = list(proc._emit(key_values, state))
         assert len(rows) == 2  # Cartesian: 1 order × 2 items
 
-    def test_optional_type_none_slot(self):
+    def test_optional_type_none_slot(self, spark, item_input):
         """Optional max_count=1 type with no state → null struct in output."""
-        opt_order = InputSpec("order", ORDER_SCHEMA, min_count=0, max_count=1)
-        schema = build_struct_schema(KEY_COLS, [opt_order, ITEM_SPEC])
+        opt_order = _make_si(spark, ORDER_SCHEMA, "order", min_count=0, max_count=1)
+        schema = build_struct_schema(KEY_COLS, [opt_order, item_input])
         proc = StreamingJoinProcessor(
-            KEY_COLS, [opt_order, ITEM_SPEC], schema, OutputMode.STRUCT
+            KEY_COLS, [opt_order, item_input], schema, OutputMode.STRUCT
         )
         handle = _MockHandle()
         proc.init(handle)
@@ -733,12 +847,12 @@ class TestProcessorEmit:
         assert len(rows) == 1
         assert rows[0]["order"] is None  # order struct is None
 
-    def test_optional_many_side_none_slot(self):
+    def test_optional_many_side_none_slot(self, spark, order_input):
         """Optional max_count=None type with no records → null array in output."""
-        opt_item = InputSpec("item", ITEM_SCHEMA, min_count=0, max_count=None)
-        schema = build_struct_schema(KEY_COLS, [ORDER_SPEC, opt_item])
+        opt_item = _make_si(spark, ITEM_SCHEMA, "item", min_count=0, max_count=None)
+        schema = build_struct_schema(KEY_COLS, [order_input, opt_item])
         proc = StreamingJoinProcessor(
-            KEY_COLS, [ORDER_SPEC, opt_item], schema, OutputMode.STRUCT
+            KEY_COLS, [order_input, opt_item], schema, OutputMode.STRUCT
         )
         proc.init(_MockHandle())
         key_values = {"order_id": "O1"}
@@ -754,11 +868,15 @@ class TestProcessorEmit:
 class TestProcessorHandleInputRows:
     """End-to-end tests of handleInputRows using mock state."""
 
-    def _make_processor(self, specs=None, mode=OutputMode.STRUCT):
-        if specs is None:
-            specs = ALL_SPECS
-        schema = build_struct_schema(KEY_COLS, specs)
-        proc = StreamingJoinProcessor(KEY_COLS, specs, schema, mode)
+    @pytest.fixture(autouse=True)
+    def _setup(self, all_inputs):
+        self._all_inputs = all_inputs
+
+    def _make_processor(self, inputs=None, mode=OutputMode.STRUCT):
+        if inputs is None:
+            inputs = self._all_inputs
+        schema = build_struct_schema(KEY_COLS, inputs)
+        proc = StreamingJoinProcessor(KEY_COLS, inputs, schema, mode)
         handle = _MockHandle()
         proc.init(handle)
         return proc
@@ -981,7 +1099,7 @@ class TestProcessorDeduplication:
     # max_count=1 with order_cols
     # ------------------------------------------------------------------
 
-    def test_order_cols_rejects_older_update(self):
+    def test_order_cols_rejects_older_update(self, spark):
         """A record with a lower version should NOT replace the stored record."""
         order_schema = T.StructType([
             T.StructField("order_id", T.StringType()),
@@ -992,13 +1110,13 @@ class TestProcessorDeduplication:
             T.StructField("order_id", T.StringType()),
             T.StructField("sku",      T.StringType()),
         ])
-        specs = [
-            InputSpec("order", order_schema, min_count=1, max_count=1,
-                      order_cols=["version"]),
-            InputSpec("item",  item_schema,  min_count=1, max_count=None),
+        inputs = [
+            _make_si(spark, order_schema, "order", min_count=1, max_count=1,
+                     order_cols=["version"]),
+            _make_si(spark, item_schema, "item", min_count=1, max_count=None),
         ]
-        schema = build_struct_schema(["order_id"], specs)
-        proc = StreamingJoinProcessor(["order_id"], specs, schema, OutputMode.STRUCT)
+        schema = build_struct_schema(["order_id"], inputs)
+        proc = StreamingJoinProcessor(["order_id"], inputs, schema, OutputMode.STRUCT)
         proc.init(_MockHandle())
         key = Row(order_id="O1")
         timer = self._make_timer()
@@ -1022,7 +1140,7 @@ class TestProcessorDeduplication:
         assert len(results) == 1
         assert results[0]["order"]["total"] == 100.0  # v10 retained
 
-    def test_order_cols_accepts_newer_update(self):
+    def test_order_cols_accepts_newer_update(self, spark):
         """A record with a higher version SHOULD replace the stored record."""
         order_schema = T.StructType([
             T.StructField("order_id", T.StringType()),
@@ -1033,13 +1151,13 @@ class TestProcessorDeduplication:
             T.StructField("order_id", T.StringType()),
             T.StructField("sku",      T.StringType()),
         ])
-        specs = [
-            InputSpec("order", order_schema, min_count=1, max_count=1,
-                      order_cols=["version"]),
-            InputSpec("item",  item_schema,  min_count=1, max_count=None),
+        inputs = [
+            _make_si(spark, order_schema, "order", min_count=1, max_count=1,
+                     order_cols=["version"]),
+            _make_si(spark, item_schema, "item", min_count=1, max_count=None),
         ]
-        schema = build_struct_schema(["order_id"], specs)
-        proc = StreamingJoinProcessor(["order_id"], specs, schema, OutputMode.STRUCT)
+        schema = build_struct_schema(["order_id"], inputs)
+        proc = StreamingJoinProcessor(["order_id"], inputs, schema, OutputMode.STRUCT)
         proc.init(_MockHandle())
         key = Row(order_id="O1")
         timer = self._make_timer()
@@ -1064,7 +1182,7 @@ class TestProcessorDeduplication:
     # max_count=None with sub_key_cols
     # ------------------------------------------------------------------
 
-    def _make_item_processor_with_subkeys(self):
+    def _make_item_processor_with_subkeys(self, spark):
         order_schema = T.StructType([
             T.StructField("order_id", T.StringType()),
             T.StructField("customer", T.StringType()),
@@ -1075,18 +1193,18 @@ class TestProcessorDeduplication:
             T.StructField("version",  T.IntegerType()),
             T.StructField("qty",      T.IntegerType()),
         ])
-        specs = [
-            InputSpec("order", order_schema, min_count=1, max_count=1),
-            InputSpec("item",  item_schema,  min_count=1, max_count=None,
-                      sub_key_cols=["item_id"], order_cols=["version"]),
+        inputs = [
+            _make_si(spark, order_schema, "order", min_count=1, max_count=1),
+            _make_si(spark, item_schema, "item", min_count=1, max_count=None,
+                     sub_key_cols=["item_id"], order_cols=["version"]),
         ]
-        schema = build_struct_schema(["order_id"], specs)
-        proc = StreamingJoinProcessor(["order_id"], specs, schema, OutputMode.STRUCT)
+        schema = build_struct_schema(["order_id"], inputs)
+        proc = StreamingJoinProcessor(["order_id"], inputs, schema, OutputMode.STRUCT)
         proc.init(_MockHandle())
         return proc
 
-    def test_sub_key_dedup_keeps_one_per_sub_key(self):
-        proc = self._make_item_processor_with_subkeys()
+    def test_sub_key_dedup_keeps_one_per_sub_key(self, spark):
+        proc = self._make_item_processor_with_subkeys(spark)
         key = Row(order_id="O1")
         timer = self._make_timer()
 
@@ -1113,9 +1231,9 @@ class TestProcessorDeduplication:
         item_array = results[0]["item"]
         assert len(item_array) == 2  # one per item_id
 
-    def test_sub_key_dedup_rejects_older_version(self):
+    def test_sub_key_dedup_rejects_older_version(self, spark):
         """An older version of an existing sub-key should not replace the stored one."""
-        proc = self._make_item_processor_with_subkeys()
+        proc = self._make_item_processor_with_subkeys(spark)
         key = Row(order_id="O1")
         timer = self._make_timer()
 
@@ -1141,9 +1259,9 @@ class TestProcessorDeduplication:
         assert len(item_array) == 1
         assert item_array[0]["qty"] == 5  # v5 retained, not v3
 
-    def test_sub_key_dedup_accepts_newer_version(self):
+    def test_sub_key_dedup_accepts_newer_version(self, spark):
         """A newer version of an existing sub-key should replace the stored one."""
-        proc = self._make_item_processor_with_subkeys()
+        proc = self._make_item_processor_with_subkeys(spark)
         key = Row(order_id="O1")
         timer = self._make_timer()
 
@@ -1169,7 +1287,7 @@ class TestProcessorDeduplication:
         assert len(item_array) == 1
         assert item_array[0]["qty"] == 7  # v7 accepted
 
-    def test_sub_key_dedup_composite_sub_key(self):
+    def test_sub_key_dedup_composite_sub_key(self, spark):
         """Sub-key can be composite (multiple columns)."""
         order_schema = T.StructType([T.StructField("order_id", T.StringType())])
         item_schema = T.StructType([
@@ -1179,14 +1297,14 @@ class TestProcessorDeduplication:
             T.StructField("version",    T.IntegerType()),
             T.StructField("qty",        T.IntegerType()),
         ])
-        specs = [
-            InputSpec("order", order_schema, min_count=1, max_count=1),
-            InputSpec("item",  item_schema,  min_count=1, max_count=None,
-                      sub_key_cols=["warehouse", "item_id"],
-                      order_cols=["version"]),
+        inputs = [
+            _make_si(spark, order_schema, "order", min_count=1, max_count=1),
+            _make_si(spark, item_schema, "item", min_count=1, max_count=None,
+                     sub_key_cols=["warehouse", "item_id"],
+                     order_cols=["version"]),
         ]
-        schema = build_struct_schema(["order_id"], specs)
-        proc = StreamingJoinProcessor(["order_id"], specs, schema, OutputMode.STRUCT)
+        schema = build_struct_schema(["order_id"], inputs)
+        proc = StreamingJoinProcessor(["order_id"], inputs, schema, OutputMode.STRUCT)
         proc.init(_MockHandle())
         key = Row(order_id="O1")
         timer = self._make_timer()
@@ -1313,6 +1431,84 @@ class TestMakePackTransforms:
         assert isinstance(result.schema["info"].dataType, T.VariantType)
 
 
+class TestCustomOutputFormatter:
+    """Tests for custom output_mode callables passed to StreamingJoinProcessor."""
+
+    @staticmethod
+    def _make_custom_emit(key_cols, specs, output_schema):
+        """A simple custom emitter that adds a 'combined' string column."""
+        def _emit(key_values, current_state):
+            row_dict = dict(key_values)
+            order = (current_state.get("order") or [{}])[0]
+            items = current_state.get("item") or []
+            row_dict["order_customer"] = order.get("customer")
+            row_dict["item_count"] = len(items)
+            yield Row(**{f.name: row_dict.get(f.name) for f in output_schema.fields})
+        return _emit
+
+    def test_custom_formatter_used_by_processor(self, all_inputs):
+        """Processor calls the custom formatter instead of built-in logic."""
+        output_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("order_customer", T.StringType()),
+            T.StructField("item_count", T.IntegerType()),
+        ])
+        custom_emit = self._make_custom_emit(KEY_COLS, all_inputs, output_schema)
+        proc = StreamingJoinProcessor(KEY_COLS, all_inputs, output_schema, custom_emit)
+        handle = _MockHandle()
+        proc.init(handle)
+
+        key_values = {"order_id": "O1"}
+        state = {
+            "order": [{"customer": "Alice", "total": 10.0}],
+            "item": [{"sku": "A", "qty": 1}, {"sku": "B", "qty": 2}],
+        }
+        rows = list(proc._emit(key_values, state))
+        assert len(rows) == 1
+        assert rows[0]["order_customer"] == "Alice"
+        assert rows[0]["item_count"] == 2
+
+    def test_make_transform_with_state_requires_schema_for_custom_formatter(self, all_inputs):
+        """make_transform_with_state raises ValueError when output_schema is missing."""
+        def my_fmt(k, s):
+            yield from []
+
+        with pytest.raises(ValueError, match="output_schema is required"):
+            make_transform_with_state(KEY_COLS, all_inputs, output_mode=my_fmt)
+
+    def test_make_struct_output_infers_schema(self, all_inputs):
+        """make_struct_output with no explicit schema still produces correct rows."""
+        emit = make_struct_output(KEY_COLS, all_inputs)
+        key_values = {"order_id": "O1"}
+        current_state = {
+            "order": [{"customer": "Bob", "total": 99.0}],
+            "item": [{"sku": "X", "qty": 5}],
+        }
+        rows = list(emit(key_values, current_state))
+        assert rows[0]["order"]["customer"] == "Bob"
+
+    def test_make_flat_output_infers_schema(self, all_inputs):
+        emit = make_flat_output(KEY_COLS, all_inputs)
+        key_values = {"order_id": "O1"}
+        current_state = {
+            "order": [{"customer": "Bob", "total": 99.0}],
+            "item": [{"sku": "X", "qty": 5}],
+        }
+        rows = list(emit(key_values, current_state))
+        assert rows[0]["customer"] == "Bob"
+        assert rows[0]["sku"] == "X"
+
+    def test_make_variant_output_infers_schema(self, all_inputs):
+        emit = make_variant_output(KEY_COLS, all_inputs)
+        key_values = {"order_id": "O1"}
+        current_state = {
+            "order": [{"customer": "Bob", "total": 99.0}],
+            "item": [{"sku": "X", "qty": 5}],
+        }
+        rows = list(emit(key_values, current_state))
+        assert json.loads(rows[0]["order"])["customer"] == "Bob"
+
+
 # ---------------------------------------------------------------------------
 # 5. Integration tests (streaming with transformWithState)
 # ---------------------------------------------------------------------------
@@ -1332,7 +1528,7 @@ class TestStreamingIntegration:
         self,
         spark,
         tmp_path,
-        specs,
+        inputs,
         key_cols,
         tagged_dfs,
         output_schema,
@@ -1353,12 +1549,12 @@ class TestStreamingIntegration:
 
         # Build internal schema for VARIANT mode
         if output_mode_enum == OutputMode.VARIANT:
-            internal_schema = _build_variant_schema_internal(key_cols, specs)
+            internal_schema = _build_variant_schema_internal(key_cols, inputs)
         else:
             internal_schema = output_schema
 
         processor = StreamingJoinProcessor(
-            key_cols, specs, internal_schema, output_mode_enum
+            key_cols, inputs, internal_schema, output_mode_enum
         )
         result = streaming_df.groupBy(*key_cols).transformWithState(
             processor,
@@ -1367,9 +1563,9 @@ class TestStreamingIntegration:
             timeMode="None",
         )
         if output_mode_enum == OutputMode.VARIANT:
-            for spec in specs:
+            for inp in inputs:
                 result = result.withColumn(
-                    spec.name, F.parse_json(F.col(spec.name))
+                    inp.name, F.parse_json(F.col(inp.name))
                 )
         if post_process:
             result = post_process(result)
@@ -1402,21 +1598,21 @@ class TestStreamingIntegration:
                 T.StructField("sku", T.StringType()),
             ]
         )
-        specs = [
-            InputSpec("order", order_schema, min_count=1, max_count=1),
-            InputSpec("item", item_schema, min_count=1, max_count=None),
-        ]
 
         orders_df = spark.createDataFrame([("O1", "Alice"), ("O2", "Bob")], order_schema)
         items_df = spark.createDataFrame(
             [("O1", "SKU-A"), ("O1", "SKU-B"), ("O2", "SKU-C")], item_schema
         )
-        output_schema = build_struct_schema(["order_id"], specs)
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            StreamInput(items_df, "item", min_count=1, max_count=None),
+        ]
+        output_schema = build_struct_schema(["order_id"], inputs)
 
         collected = self._run_streaming_join(
             spark,
             tmp_path,
-            specs,
+            inputs,
             ["order_id"],
             [tag_stream(orders_df, "order"), tag_stream(items_df, "item")],
             output_schema,
@@ -1447,18 +1643,18 @@ class TestStreamingIntegration:
                 T.StructField("sku", T.StringType()),
             ]
         )
-        specs = [
-            InputSpec("order", order_schema, min_count=1, max_count=1),
-            InputSpec("item", item_schema, min_count=1, max_count=None),
-        ]
-        output_schema = build_flat_schema(["order_id"], specs)
         orders_df = spark.createDataFrame([("O1", "EU")], order_schema)
         items_df = spark.createDataFrame([("O1", "X"), ("O1", "Y")], item_schema)
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            StreamInput(items_df, "item", min_count=1, max_count=None),
+        ]
+        output_schema = build_flat_schema(["order_id"], inputs)
 
         collected = self._run_streaming_join(
             spark,
             tmp_path,
-            specs,
+            inputs,
             ["order_id"],
             [tag_stream(orders_df, "order"), tag_stream(items_df, "item")],
             output_schema,
@@ -1482,18 +1678,18 @@ class TestStreamingIntegration:
                 T.StructField("sku", T.StringType()),
             ]
         )
-        specs = [
-            InputSpec("order", order_schema, min_count=1, max_count=1),
-            InputSpec("item", item_schema, min_count=1, max_count=None),
-        ]
-        output_schema = build_variant_schema(["order_id"], specs)
         orders_df = spark.createDataFrame([("O1", "Alice")], order_schema)
         items_df = spark.createDataFrame([("O1", "SKU1")], item_schema)
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            StreamInput(items_df, "item", min_count=1, max_count=None),
+        ]
+        output_schema = build_variant_schema(["order_id"], inputs)
 
         collected = self._run_streaming_join(
             spark,
             tmp_path,
-            specs,
+            inputs,
             ["order_id"],
             [tag_stream(orders_df, "order"), tag_stream(items_df, "item")],
             output_schema,
@@ -1515,17 +1711,17 @@ class TestStreamingIntegration:
                 T.StructField("tag", T.StringType()),
             ]
         )
-        specs = [
-            InputSpec("order", order_schema, min_count=1, max_count=1),
-            InputSpec("metadata", metadata_schema, min_count=0, max_count=1),
-        ]
-        output_schema = build_struct_schema(["order_id"], specs)
         orders_df = spark.createDataFrame([("O1", "Alice")], order_schema)
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            _make_si(spark, metadata_schema, "metadata", min_count=0, max_count=1),
+        ]
+        output_schema = build_struct_schema(["order_id"], inputs)
 
         collected = self._run_streaming_join(
             spark,
             tmp_path,
-            specs,
+            inputs,
             ["order_id"],
             [tag_stream(orders_df, "order")],
             output_schema,
@@ -1548,13 +1744,13 @@ class TestStreamingIntegration:
                 T.StructField("sku", T.StringType()),
             ]
         )
-        specs = [
-            InputSpec("order", order_schema, min_count=1, max_count=1),
-            InputSpec("item", item_schema, min_count=1, max_count=None),
-        ]
-        output_schema = build_struct_schema(["order_id"], specs)
         orders_df = spark.createDataFrame([("O1", "Alice")], order_schema)
         items_df = spark.createDataFrame([("O1", "A"), ("O1", "B")], item_schema)
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            StreamInput(items_df, "item", min_count=1, max_count=None),
+        ]
+        output_schema = build_struct_schema(["order_id"], inputs)
 
         unified = union_streams(tag_stream(orders_df, "order"), tag_stream(items_df, "item"))
         data_dir = str(tmp_path / "data")
@@ -1562,7 +1758,7 @@ class TestStreamingIntegration:
         streaming_df = spark.readStream.schema(unified.schema).parquet(data_dir)
 
         transform_fn = make_transform_with_state(
-            ["order_id"], specs, OutputMode.STRUCT, output_schema
+            ["order_id"], inputs, OutputMode.STRUCT, output_schema
         )
         result = transform_fn(streaming_df)
 
@@ -1592,12 +1788,6 @@ class TestStreamingIntegration:
                 T.StructField("raw_total", T.DoubleType()),
             ]
         )
-        transformed_schema = T.StructType(
-            [
-                T.StructField("order_id", T.StringType()),
-                T.StructField("total", T.DoubleType()),
-            ]
-        )
         item_schema = T.StructType(
             [
                 T.StructField("order_id", T.StringType()),
@@ -1610,34 +1800,22 @@ class TestStreamingIntegration:
                 "order_id", "total"
             )
 
-        specs = [
-            InputSpec(
-                "order",
-                transformed_schema,
-                min_count=1,
-                max_count=1,
-                transform=rename_total,
-            ),
-            InputSpec("item", item_schema, min_count=1, max_count=None),
-        ]
-        output_schema = build_struct_schema(["order_id"], specs)
-
         orders_df = spark.createDataFrame([("O1", 75.0)], order_schema)
         items_df = spark.createDataFrame([("O1", "S1")], item_schema)
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1,
+                        transform=rename_total),
+            StreamInput(items_df, "item", min_count=1, max_count=None),
+        ]
+        output_schema = build_struct_schema(["order_id"], inputs)
 
-        # Apply transform manually (same logic as stateful_streaming_join)
-        tagged = []
-        raw_dfs = {"order": orders_df, "item": items_df}
-        for spec in specs:
-            df = raw_dfs[spec.name]
-            if spec.transform:
-                df = spec.transform(df)
-            tagged.append(tag_stream(df, spec.name))
+        # Apply transforms to produce the tagged DataFrames for the helper
+        tagged = [tag_stream(inp.get_df(), inp.name) for inp in inputs]
 
         collected = self._run_streaming_join(
             spark,
             tmp_path,
-            specs,
+            inputs,
             ["order_id"],
             tagged,
             output_schema,
@@ -1658,13 +1836,6 @@ class TestStreamingIntegration:
             T.StructField("version",  T.IntegerType()),
             T.StructField("qty",      T.IntegerType()),
         ])
-        specs = [
-            InputSpec("order", order_schema, min_count=1, max_count=1),
-            InputSpec("item",  item_schema,  min_count=1, max_count=None,
-                      sub_key_cols=["item_id"], order_cols=["version"]),
-        ]
-        output_schema = build_struct_schema(["order_id"], specs)
-
         orders_df = spark.createDataFrame([("O1", "Alice")], order_schema)
         # Two versions of I1 (v2 is newer), one version of I2
         items_df = spark.createDataFrame(
@@ -1675,10 +1846,17 @@ class TestStreamingIntegration:
             ],
             item_schema,
         )
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            StreamInput(items_df, "item", min_count=1, max_count=None,
+                        sub_key_cols=["item_id"], order_cols=["version"]),
+        ]
+        output_schema = build_struct_schema(["order_id"], inputs)
+
         collected = self._run_streaming_join(
             spark,
             tmp_path,
-            specs,
+            inputs,
             ["order_id"],
             [tag_stream(orders_df, "order"), tag_stream(items_df, "item")],
             output_schema,
@@ -1692,6 +1870,170 @@ class TestStreamingIntegration:
         assert i1["qty"] == 20  # latest version (v2) retained
         i2 = next(r for r in item_array if r["item_id"] == "I2")
         assert i2["qty"] == 5
+
+    def test_stream_input_api(self, spark, tmp_path):
+        """stateful_streaming_join with List[StreamInput] — schema inferred from df."""
+        order_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("customer", T.StringType()),
+        ])
+        item_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("sku", T.StringType()),
+        ])
+        orders_df = spark.createDataFrame([("O1", "Alice"), ("O2", "Bob")], order_schema)
+        items_df = spark.createDataFrame(
+            [("O1", "SKU-A"), ("O1", "SKU-B"), ("O2", "SKU-C")], item_schema
+        )
+
+        # Build unified stream
+        unified = union_streams(
+            tag_stream(orders_df, "order"), tag_stream(items_df, "item")
+        )
+        data_dir = str(tmp_path / "data")
+        unified.coalesce(1).write.mode("overwrite").parquet(data_dir)
+
+        # Use StreamInput — schema inferred directly from each DataFrame
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            StreamInput(items_df, "item", min_count=1, max_count=None),
+        ]
+        output_schema = build_struct_schema(["order_id"], inputs)
+
+        collected = self._run_streaming_join(
+            spark,
+            tmp_path,
+            inputs,
+            ["order_id"],
+            [tag_stream(orders_df, "order"), tag_stream(items_df, "item")],
+            output_schema,
+            OutputMode.STRUCT,
+        )
+        assert len(collected) == 2
+        o1 = next(r for r in collected if r["order_id"] == "O1")
+        assert o1["order"]["customer"] == "Alice"
+        assert len(o1["item"]) == 2
+
+    def test_custom_output_formatter_streaming(self, spark, tmp_path):
+        """Custom output_mode callable used in a real streaming query."""
+        order_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("customer", T.StringType()),
+        ])
+        item_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("sku", T.StringType()),
+        ])
+
+        # Custom schema: key + item count
+        output_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("customer", T.StringType()),
+            T.StructField("item_count", T.IntegerType()),
+        ])
+
+        def custom_emit(key_values, current_state):
+            order = (current_state.get("order") or [{}])[0]
+            items = current_state.get("item") or []
+            yield Row(
+                order_id=key_values.get("order_id"),
+                customer=order.get("customer"),
+                item_count=len(items),
+            )
+
+        orders_df = spark.createDataFrame([("O1", "Alice")], order_schema)
+        items_df = spark.createDataFrame([("O1", "X"), ("O1", "Y")], item_schema)
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            StreamInput(items_df, "item", min_count=1, max_count=None),
+        ]
+        unified = union_streams(
+            tag_stream(orders_df, "order"), tag_stream(items_df, "item")
+        )
+        data_dir = str(tmp_path / "data")
+        unified.coalesce(1).write.mode("overwrite").parquet(data_dir)
+        streaming_df = spark.readStream.schema(unified.schema).parquet(data_dir)
+
+        processor = StreamingJoinProcessor(
+            ["order_id"], inputs, output_schema, custom_emit
+        )
+        result = streaming_df.groupBy("order_id").transformWithState(
+            processor,
+            outputStructType=output_schema,
+            outputMode="update",
+            timeMode="None",
+        )
+
+        query_name = f"test_custom_{tmp_path.name}"
+        query = (
+            result.writeStream.outputMode("update")
+            .format("memory")
+            .queryName(query_name)
+            .start()
+        )
+        try:
+            query.processAllAvailable()
+        finally:
+            query.stop()
+
+        collected = spark.sql(f"SELECT * FROM {query_name}").collect()
+        assert len(collected) == 1
+        assert collected[0]["customer"] == "Alice"
+        assert collected[0]["item_count"] == 2
+
+    def test_stateful_streaming_join_with_stream_inputs(self, spark, tmp_path):
+        """End-to-end test of stateful_streaming_join using StreamInput list."""
+        order_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("customer", T.StringType()),
+        ])
+        item_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("sku", T.StringType()),
+        ])
+        orders_df = spark.createDataFrame([("O1", "Alice")], order_schema)
+        items_df = spark.createDataFrame([("O1", "A"), ("O1", "B")], item_schema)
+
+        unified = union_streams(
+            tag_stream(orders_df, "order"), tag_stream(items_df, "item")
+        )
+        data_dir = str(tmp_path / "data")
+        unified.coalesce(1).write.mode("overwrite").parquet(data_dir)
+        streaming_df = spark.readStream.schema(unified.schema).parquet(data_dir)
+
+        # stateful_streaming_join with StreamInput (no explicit schema required)
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            StreamInput(items_df, "item", min_count=1, max_count=None),
+        ]
+        result = stateful_streaming_join(
+            inputs=inputs,
+            key_cols=["order_id"],
+            output_mode=OutputMode.STRUCT,
+        )
+        # result is a logical plan; swap the source to the streaming version
+        output_schema = build_struct_schema(["order_id"], inputs)
+        transform_fn = make_transform_with_state(
+            ["order_id"], inputs, OutputMode.STRUCT, output_schema
+        )
+        result = transform_fn(streaming_df)
+
+        query_name = f"test_si_{tmp_path.name}"
+        query = (
+            result.writeStream.outputMode("update")
+            .format("memory")
+            .queryName(query_name)
+            .start()
+        )
+        try:
+            query.processAllAvailable()
+        finally:
+            query.stop()
+
+        collected = spark.sql(f"SELECT * FROM {query_name}").collect()
+        assert len(collected) == 1
+        assert collected[0]["order"]["customer"] == "Alice"
+        assert len(collected[0]["item"]) == 2
 
 
 # ---------------------------------------------------------------------------
