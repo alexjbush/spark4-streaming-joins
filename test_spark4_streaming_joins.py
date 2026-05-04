@@ -31,6 +31,7 @@ from pyspark.sql import types as T
 from spark4_streaming_joins import (
     InputSpec,
     OutputMode,
+    PandasStreamingJoinProcessor,
     StreamInput,
     StreamingJoinProcessor,
     _build_flat_column_map,
@@ -2065,3 +2066,382 @@ class TestDictTupleSerialization:
         d = {"a": "x"}  # "b" missing
         tup = _dict_to_tuple(d, schema)
         assert tup == ("x", None)
+
+
+# ---------------------------------------------------------------------------
+# 6. PandasStreamingJoinProcessor — unit tests (mocked state)
+# ---------------------------------------------------------------------------
+
+
+class TestPandasProcessor:
+    """Tests for PandasStreamingJoinProcessor using mocked state."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, all_inputs):
+        self.schema = build_struct_schema(KEY_COLS, all_inputs)
+        self.processor = PandasStreamingJoinProcessor(
+            KEY_COLS, all_inputs, self.schema, OutputMode.STRUCT
+        )
+        handle = _MockHandle()
+        self.processor.init(handle)
+
+    def _make_timer(self):
+        tv = MagicMock()
+        tv.getCurrentProcessingTimeInMs.return_value = 0
+        tv.getCurrentWatermarkInMs.return_value = 0
+        return tv
+
+    def _make_pandas_df(self, rows):
+        """Wrap a list of Row dicts into a single pandas DataFrame."""
+        import pandas as pd
+        return pd.DataFrame([r.asDict() for r in rows])
+
+    def test_init_creates_state_for_each_input(self, all_inputs):
+        proc = PandasStreamingJoinProcessor(
+            KEY_COLS, all_inputs, self.schema, OutputMode.STRUCT
+        )
+        handle = _MockHandle()
+        proc.init(handle)
+        assert "__join_order__" in handle._states
+        assert "__join_item__" in handle._states
+
+    def test_no_emit_when_required_missing(self):
+        """Sending only an item row (not an order) should not emit."""
+        key = ("O1",)
+        item_df = self._make_pandas_df([
+            Row(**{
+                "_stream_type": "item",
+                "order_id": "O1",
+                "sku": "A",
+                "qty": 1,
+                "customer": None,
+                "total": None,
+            })
+        ])
+        result = list(self.processor.handleInputRows(key, iter([item_df]), self._make_timer()))
+        assert result == []
+
+    def test_emit_when_all_required_present(self):
+        """Both order and item rows present → one output pandas DataFrame."""
+        key = ("O1",)
+        timer = self._make_timer()
+
+        order_df = self._make_pandas_df([
+            Row(**{
+                "_stream_type": "order",
+                "order_id": "O1",
+                "customer": "Alice",
+                "total": 50.0,
+                "sku": None,
+                "qty": None,
+            })
+        ])
+        item_df = self._make_pandas_df([
+            Row(**{
+                "_stream_type": "item",
+                "order_id": "O1",
+                "customer": None,
+                "total": None,
+                "sku": "S1",
+                "qty": 2,
+            })
+        ])
+        list(self.processor.handleInputRows(key, iter([order_df]), timer))
+        results = list(self.processor.handleInputRows(key, iter([item_df]), timer))
+        assert len(results) == 1
+        import pandas as pd
+        assert isinstance(results[0], pd.DataFrame)
+        assert len(results[0]) == 1
+
+    def test_output_columns_match_schema(self):
+        """Output DataFrame columns must match the declared output schema."""
+        key = ("O1",)
+        timer = self._make_timer()
+
+        order_df = self._make_pandas_df([
+            Row(**{
+                "_stream_type": "order",
+                "order_id": "O1",
+                "customer": "Bob",
+                "total": 99.0,
+                "sku": None,
+                "qty": None,
+            })
+        ])
+        item_df = self._make_pandas_df([
+            Row(**{
+                "_stream_type": "item",
+                "order_id": "O1",
+                "customer": None,
+                "total": None,
+                "sku": "X",
+                "qty": 3,
+            })
+        ])
+        list(self.processor.handleInputRows(key, iter([order_df]), timer))
+        results = list(self.processor.handleInputRows(key, iter([item_df]), timer))
+        expected_cols = {f.name for f in self.schema.fields}
+        assert set(results[0].columns) == expected_cols
+
+
+# ---------------------------------------------------------------------------
+# 7. Integration tests — PandasStreamingJoinProcessor (streaming)
+# ---------------------------------------------------------------------------
+
+
+class TestPandasStreamingIntegration:
+    """Full end-to-end tests using transformWithStateInPandas.
+
+    These tests mirror :class:`TestStreamingIntegration` but use
+    ``use_pandas=True`` (or directly invoke the pandas processor /
+    ``transformWithStateInPandas``).  The expected outputs are identical to
+    the standard implementation.
+    """
+
+    def _run_pandas_streaming_join(
+        self,
+        spark,
+        tmp_path,
+        inputs,
+        key_cols,
+        tagged_dfs,
+        output_schema,
+        output_mode_enum,
+        post_process=None,
+    ):
+        """Helper: write unified tagged data to parquet, run pandas streaming join."""
+        unified = union_streams(*tagged_dfs)
+        data_dir = str(tmp_path / "data")
+        unified.coalesce(1).write.mode("overwrite").parquet(data_dir)
+        streaming_df = spark.readStream.schema(unified.schema).parquet(data_dir)
+
+        if output_mode_enum == OutputMode.VARIANT:
+            internal_schema = _build_variant_schema_internal(key_cols, inputs)
+        else:
+            internal_schema = output_schema
+
+        processor = PandasStreamingJoinProcessor(
+            key_cols, inputs, internal_schema, output_mode_enum
+        )
+        result = streaming_df.groupBy(*key_cols).transformWithStateInPandas(
+            processor,
+            outputStructType=internal_schema,
+            outputMode="update",
+            timeMode="None",
+        )
+        if output_mode_enum == OutputMode.VARIANT:
+            for inp in inputs:
+                result = result.withColumn(inp.name, F.parse_json(F.col(inp.name)))
+        if post_process:
+            result = post_process(result)
+
+        query_name = f"pandas_{tmp_path.name}"
+        query = (
+            result.writeStream.outputMode("update")
+            .format("memory")
+            .queryName(query_name)
+            .start()
+        )
+        try:
+            query.processAllAvailable()
+        finally:
+            query.stop()
+
+        return spark.sql(f"SELECT * FROM {query_name}").collect()
+
+    def test_pandas_struct_mode_basic_join(self, spark, tmp_path):
+        """Pandas processor: STRUCT mode produces the same output as Row processor."""
+        order_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("customer", T.StringType()),
+        ])
+        item_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("sku", T.StringType()),
+        ])
+        orders_df = spark.createDataFrame([("O1", "Alice"), ("O2", "Bob")], order_schema)
+        items_df = spark.createDataFrame(
+            [("O1", "SKU-A"), ("O1", "SKU-B"), ("O2", "SKU-C")], item_schema
+        )
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            StreamInput(items_df, "item", min_count=1, max_count=None),
+        ]
+        output_schema = build_struct_schema(["order_id"], inputs)
+
+        collected = self._run_pandas_streaming_join(
+            spark, tmp_path, inputs, ["order_id"],
+            [tag_stream(orders_df, "order"), tag_stream(items_df, "item")],
+            output_schema, OutputMode.STRUCT,
+        )
+        assert len(collected) == 2
+        order_ids = {r["order_id"] for r in collected}
+        assert order_ids == {"O1", "O2"}
+        o1 = next(r for r in collected if r["order_id"] == "O1")
+        assert o1["order"]["customer"] == "Alice"
+        assert isinstance(o1["item"], list)
+        assert len(o1["item"]) == 2
+        o2 = next(r for r in collected if r["order_id"] == "O2")
+        assert len(o2["item"]) == 1
+
+    def test_pandas_flat_mode_basic_join(self, spark, tmp_path):
+        """Pandas processor: FLAT mode."""
+        order_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("region", T.StringType()),
+        ])
+        item_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("sku", T.StringType()),
+        ])
+        orders_df = spark.createDataFrame([("O1", "EU")], order_schema)
+        items_df = spark.createDataFrame([("O1", "X"), ("O1", "Y")], item_schema)
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            StreamInput(items_df, "item", min_count=1, max_count=None),
+        ]
+        output_schema = build_flat_schema(["order_id"], inputs)
+
+        collected = self._run_pandas_streaming_join(
+            spark, tmp_path, inputs, ["order_id"],
+            [tag_stream(orders_df, "order"), tag_stream(items_df, "item")],
+            output_schema, OutputMode.FLAT,
+        )
+        assert len(collected) == 2
+        for r in collected:
+            assert r["region"] == "EU"
+
+    def test_pandas_variant_mode_basic_join(self, spark, tmp_path):
+        """Pandas processor: VARIANT mode."""
+        order_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("customer", T.StringType()),
+        ])
+        item_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("sku", T.StringType()),
+        ])
+        orders_df = spark.createDataFrame([("O1", "Alice")], order_schema)
+        items_df = spark.createDataFrame([("O1", "SKU1")], item_schema)
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            StreamInput(items_df, "item", min_count=1, max_count=None),
+        ]
+        output_schema = build_variant_schema(["order_id"], inputs)
+
+        collected = self._run_pandas_streaming_join(
+            spark, tmp_path, inputs, ["order_id"],
+            [tag_stream(orders_df, "order"), tag_stream(items_df, "item")],
+            output_schema, OutputMode.VARIANT,
+        )
+        assert len(collected) == 1
+
+    def test_pandas_use_pandas_flag_in_stateful_streaming_join(self, spark, tmp_path):
+        """stateful_streaming_join with use_pandas=True is a drop-in replacement."""
+        order_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("customer", T.StringType()),
+        ])
+        item_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("sku", T.StringType()),
+        ])
+        orders_df = spark.createDataFrame([("O1", "Alice")], order_schema)
+        items_df = spark.createDataFrame([("O1", "A"), ("O1", "B")], item_schema)
+
+        unified = union_streams(
+            tag_stream(orders_df, "order"), tag_stream(items_df, "item")
+        )
+        data_dir = str(tmp_path / "data")
+        unified.coalesce(1).write.mode("overwrite").parquet(data_dir)
+        streaming_df = spark.readStream.schema(unified.schema).parquet(data_dir)
+
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            StreamInput(items_df, "item", min_count=1, max_count=None),
+        ]
+        output_schema = build_struct_schema(["order_id"], inputs)
+        transform_fn = make_transform_with_state(
+            ["order_id"], inputs, OutputMode.STRUCT, output_schema,
+            use_pandas=True,
+        )
+        result = transform_fn(streaming_df)
+
+        query_name = f"pandas_flag_{tmp_path.name}"
+        query = (
+            result.writeStream.outputMode("update")
+            .format("memory")
+            .queryName(query_name)
+            .start()
+        )
+        try:
+            query.processAllAvailable()
+        finally:
+            query.stop()
+
+        collected = spark.sql(f"SELECT * FROM {query_name}").collect()
+        assert len(collected) == 1
+        assert collected[0]["order"]["customer"] == "Alice"
+        assert isinstance(collected[0]["item"], list)
+        assert len(collected[0]["item"]) == 2
+
+    def test_pandas_optional_type_emits_null(self, spark, tmp_path):
+        """Pandas processor: optional stream absent → null column in output."""
+        order_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("customer", T.StringType()),
+        ])
+        meta_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("tag", T.StringType()),
+        ])
+        orders_df = spark.createDataFrame([("O1", "Alice")], order_schema)
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            _make_si(spark, meta_schema, "metadata", min_count=0, max_count=1),
+        ]
+        output_schema = build_struct_schema(["order_id"], inputs)
+
+        collected = self._run_pandas_streaming_join(
+            spark, tmp_path, inputs, ["order_id"],
+            [tag_stream(orders_df, "order")],
+            output_schema, OutputMode.STRUCT,
+        )
+        assert len(collected) == 1
+        assert collected[0]["metadata"] is None
+
+    def test_pandas_sub_key_dedup(self, spark, tmp_path):
+        """Pandas processor: sub_key_cols deduplication keeps latest version per item_id."""
+        order_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("customer", T.StringType()),
+        ])
+        item_schema = T.StructType([
+            T.StructField("order_id", T.StringType()),
+            T.StructField("item_id", T.StringType()),
+            T.StructField("version", T.IntegerType()),
+            T.StructField("qty", T.IntegerType()),
+        ])
+        orders_df = spark.createDataFrame([("O1", "Alice")], order_schema)
+        items_df = spark.createDataFrame(
+            [("O1", "I1", 1, 10), ("O1", "I1", 2, 20), ("O1", "I2", 1, 5)],
+            item_schema,
+        )
+        inputs = [
+            StreamInput(orders_df, "order", min_count=1, max_count=1),
+            StreamInput(items_df, "item", min_count=1, max_count=None,
+                        sub_key_cols=["item_id"], order_cols=["version"]),
+        ]
+        output_schema = build_struct_schema(["order_id"], inputs)
+
+        collected = self._run_pandas_streaming_join(
+            spark, tmp_path, inputs, ["order_id"],
+            [tag_stream(orders_df, "order"), tag_stream(items_df, "item")],
+            output_schema, OutputMode.STRUCT,
+        )
+        assert len(collected) == 1
+        item_array = collected[0]["item"]
+        assert len(item_array) == 2
+        i1 = next(r for r in item_array if r["item_id"] == "I1")
+        assert i1["qty"] == 20  # latest version retained
+
