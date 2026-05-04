@@ -1892,7 +1892,6 @@ class TestStreamingIntegration:
         )
         data_dir = str(tmp_path / "data")
         unified.coalesce(1).write.mode("overwrite").parquet(data_dir)
-        streaming_df = spark.readStream.schema(unified.schema).parquet(data_dir)
 
         # Use StreamInput — schema inferred directly from each DataFrame
         inputs = [
