@@ -339,12 +339,15 @@ class StreamInput:
 
     # Computed in __post_init__; not an __init__ parameter.
     _effective_df: DataFrame = field(init=False, repr=False, compare=False)
+    _schema: T.StructType = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # Apply transform eagerly (plan-only, no computation) to get effective df.
         self._effective_df = (
             self.transform(self.df) if self.transform is not None else self.df
         )
+        # Cache the schema so it survives pickling (see __getstate__).
+        self._schema = self._effective_df.schema
         # Run the same cardinality / sub-key validations as InputSpec.
         if self.min_count not in (0, 1):
             raise ValueError(
@@ -359,10 +362,23 @@ class StreamInput:
         if self.order_cols is not None and self.comparator is None:
             self.comparator = make_sequence_comparator(self.order_cols)
 
+    def __getstate__(self) -> Dict[str, Any]:
+        # DataFrames hold a SparkContext reference and cannot be pickled.
+        # Drop them so that StreamInput (and objects that capture it in
+        # closures, e.g. StreamingJoinProcessor) can be serialised to workers.
+        # The schema is preserved via the separately cached ``_schema`` field.
+        state = self.__dict__.copy()
+        state["df"] = None
+        state["_effective_df"] = None
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+
     @property
     def schema(self) -> T.StructType:
         """Effective Spark schema of the DataFrame after applying ``transform``."""
-        return self._effective_df.schema
+        return self._schema
 
     def get_df(self) -> DataFrame:
         """Return the DataFrame with ``transform`` already applied."""
