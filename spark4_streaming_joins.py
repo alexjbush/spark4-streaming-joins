@@ -1068,6 +1068,36 @@ class StreamingJoinProcessor(StatefulProcessor):
 # Pandas stateful processor (transformWithStateInPandas)
 # ---------------------------------------------------------------------------
 
+_PANDAS_INT_TYPES = (
+    T.ByteType,
+    T.ShortType,
+    T.IntegerType,
+    T.LongType,
+)
+
+
+def _cast_pandas_int_fields(
+    row_dict: Dict[str, Any], schema: T.StructType
+) -> Dict[str, Any]:
+    """Return a copy of *row_dict* with float values cast to ``int`` for
+    integer-typed fields.
+
+    When streaming DataFrames are unioned with ``allowMissingColumns=True``
+    and then partitioned through ``transformWithStateInPandas``, pandas
+    promotes integer columns to ``float64`` in rows where other streams have
+    ``NULL`` for those columns.  Arrow cannot round-trip ``float`` values
+    through an ``IntegerType`` state schema, so we normalise here.
+    """
+    if not any(isinstance(f.dataType, _PANDAS_INT_TYPES) for f in schema.fields):
+        return row_dict  # fast-path: no int columns
+    result = dict(row_dict)
+    for fld in schema.fields:
+        if isinstance(fld.dataType, _PANDAS_INT_TYPES):
+            val = result.get(fld.name)
+            if isinstance(val, float) and not __import__("math").isnan(val):
+                result[fld.name] = int(val)
+    return result
+
 
 class PandasStreamingJoinProcessor(StreamingJoinProcessor):
     """Stateful processor variant for use with ``transformWithStateInPandas``.
@@ -1103,9 +1133,28 @@ class PandasStreamingJoinProcessor(StreamingJoinProcessor):
         joined records as a pandas DataFrame."""
         import pandas as pd
 
+        known_types: set = set(self._specs.keys())
+
         # ── 1. Collect incoming rows by type ─────────────────────────────
         new_rows_by_type: Dict[str, List[tuple]] = {}
         for df in rows:
+            # Detect the stream-type column.  When Arrow serialises the
+            # DataFrame for the Python worker it may rename columns whose
+            # names begin with '_' to a positional token (e.g. '_stream_type'
+            # → '_2').  We locate the column by checking which column's
+            # non-null values are all recognised stream-type names.
+            stream_type_col: Optional[str] = None
+            if _STREAM_TYPE_COL in df.columns:
+                stream_type_col = _STREAM_TYPE_COL
+            else:
+                for col_name in df.columns:
+                    col_vals = set(df[col_name].dropna().astype(str).unique())
+                    if col_vals and col_vals.issubset(known_types):
+                        stream_type_col = col_name
+                        break
+            if stream_type_col is None:
+                continue
+
             for _, row_series in df.iterrows():
                 # pandas represents None as NaN for numeric dtypes; normalise.
                 row_dict: Dict[str, Any] = {
@@ -1119,12 +1168,20 @@ class PandasStreamingJoinProcessor(StreamingJoinProcessor):
                     )
                     for k, v in row_series.to_dict().items()
                 }
-                stream_type: str = row_dict.get(_STREAM_TYPE_COL, "")
+                stream_type: str = row_dict.get(stream_type_col, "")
                 if stream_type not in self._specs:
                     continue
-                data_tuple = _dict_to_tuple(
-                    row_dict, self._data_schemas[stream_type]
-                )
+                # Re-map the (possibly renamed) stream-type column so that
+                # _dict_to_tuple can find data fields by their original names.
+                if stream_type_col != _STREAM_TYPE_COL:
+                    row_dict[_STREAM_TYPE_COL] = row_dict.pop(stream_type_col)
+                # pandas promotes int columns to float64 when NaN values are
+                # present (union of streams).  Cast back to int so that Arrow
+                # can round-trip the values through the state store schema and
+                # produce the correct output types.
+                data_schema = self._data_schemas[stream_type]
+                row_dict = _cast_pandas_int_fields(row_dict, data_schema)
+                data_tuple = _dict_to_tuple(row_dict, data_schema)
                 new_rows_by_type.setdefault(stream_type, []).append(data_tuple)
 
         # ── 2. Update state ───────────────────────────────────────────────
@@ -1154,10 +1211,11 @@ class PandasStreamingJoinProcessor(StreamingJoinProcessor):
         if output_rows:
             col_names = [f.name for f in self._output_schema.fields]
             output_dicts = [
-                {c: row_obj.asDict().get(c) for c in col_names}
+                {c: row_obj.asDict(recursive=True).get(c) for c in col_names}
                 for row_obj in output_rows
             ]
             yield pd.DataFrame(output_dicts, columns=col_names)
+
 
 
 # ---------------------------------------------------------------------------

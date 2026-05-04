@@ -24,7 +24,7 @@ jobs:
         run: ruff check spark4_streaming_joins.py test_spark4_streaming_joins.py
 
   test:
-    name: Unit tests
+    name: Unit tests (Python)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,3 +45,30 @@ jobs:
 
       - name: Run tests
         run: python -m pytest test_spark4_streaming_joins.py -v
+
+  test-scala:
+    name: Unit tests (Scala)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache SBT
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.sbt
+            ~/.ivy2/cache
+            ~/.cache/coursier
+          key: ${{ runner.os }}-sbt-${{ hashFiles('scala/build.sbt', 'scala/project/build.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-sbt-
+
+      - name: Run Scala tests
+        working-directory: scala
+        run: sbt test
+
