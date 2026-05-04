@@ -354,7 +354,7 @@ The built-in formatters are exposed as factory functions so you can reuse them a
 from spark4_streaming_joins import make_struct_output, make_flat_output, make_variant_output
 
 # Default STRUCT formatter
-emit = make_struct_output(key_cols, specs)
+emit = make_struct_output(key_cols, inputs)
 
 # Wrap it to add post-processing
 def my_formatter(key_values, current_state):
@@ -699,15 +699,15 @@ These factory functions produce `(key_values, current_state) → Iterator[Row]` 
 
 | Factory | Signature | Description |
 |---------|-----------|-------------|
-| `make_flat_output` | `(key_cols, specs, output_schema=None)` | Built-in FLAT layout (Cartesian product). |
-| `make_struct_output` | `(key_cols, specs, output_schema=None)` | Built-in STRUCT layout (nested struct / array). |
-| `make_variant_output` | `(key_cols, specs, output_schema=None)` | Built-in VARIANT layout (internal JSON strings). |
+| `make_flat_output` | `(key_cols, inputs, output_schema=None)` | Built-in FLAT layout (Cartesian product). |
+| `make_struct_output` | `(key_cols, inputs, output_schema=None)` | Built-in STRUCT layout (nested struct / array). |
+| `make_variant_output` | `(key_cols, inputs, output_schema=None)` | Built-in VARIANT layout (internal JSON strings). |
 
 ```python
 from spark4_streaming_joins import make_struct_output
 
 # Use as-is
-emit = make_struct_output(key_cols, specs)
+emit = make_struct_output(key_cols, inputs)
 
 # Or wrap to add an extra column
 def my_formatter(key_values, current_state):

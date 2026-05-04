@@ -274,9 +274,7 @@ class TestStreamInput:
 
 
 class TestInputSpecSchemaNone:
-    """Placeholder: schema=None tests removed because InputSpec no longer has a schema field."""
-
-    pass
+    """Schema is no longer stored in InputSpec; these tests have been removed."""
 
 
 # ---------------------------------------------------------------------------
