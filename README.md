@@ -217,13 +217,12 @@ The schema is always available via `stream_input.schema` and the (possibly trans
 
 ### InputSpec (lower-level)
 
-`InputSpec` is the lower-level configuration object.  The schema can now be omitted when using `StreamInput` (which infers it automatically), but must be provided when using `InputSpec` directly with `StreamingJoinProcessor` or schema-builder functions.
+`InputSpec` is the lower-level configuration object.  It carries join configuration but not the stream schema — use `StreamInput` (which infers schema automatically from the DataFrame) for the recommended approach.
 
 ```python
 @dataclass
 class InputSpec:
     name:         str
-    schema:       Optional[StructType]                             = None
     min_count:    int                                              = 0
     max_count:    Optional[int]                                    = 1
     transform:    Optional[Callable[[DataFrame], DataFrame]]      = None
@@ -235,10 +234,9 @@ class InputSpec:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `name` | `str` | — | **Required.** Unique identifier for this stream. Used as the `_stream_type` tag value and as the nested column name in `STRUCT`/`VARIANT` output. |
-| `schema` | `StructType \| None` | `None` | Full Spark schema of the stream, **including** the join key column(s).  Required when using `InputSpec` directly with `StreamingJoinProcessor` or schema-builder functions; not needed when constructing via `StreamInput.to_spec()`. |
 | `min_count` | `int` | `0` | `0` = optional (emits `null` if no record exists yet). `1` = required (output is suppressed until at least one record arrives). |
 | `max_count` | `int \| None` | `1` | `1` = keep only the latest record per key (`ValueState`). `None` = keep records per key, deduplicated by `sub_key_cols` when set (`ListState`). In STRUCT/VARIANT output, `max_count=None` columns become **arrays**. |
-| `transform` | `callable` | `None` | Optional `(DataFrame) → DataFrame` applied to the raw input **before** tagging/unioning. The `schema` must reflect the shape of the DataFrame **after** the transform. |
+| `transform` | `callable` | `None` | Optional `(DataFrame) → DataFrame` applied to the raw input **before** tagging/unioning. When using `StreamInput`, schema is inferred after the transform. |
 | `sub_key_cols` | `list[str] \| None` | `None` | Sub-key columns for deduplication within a `max_count=None` stream. One record is kept per unique sub-key combination. Requires `max_count=None`. |
 | `order_cols` | `list[str] \| None` | `None` | Column(s) that determine the "newest" record. When provided, a default major-to-minor `make_sequence_comparator` is built automatically. Used for both `max_count=1` (decide whether to replace stored record) and `max_count=None` with `sub_key_cols` (decide whether to replace a stored sub-key record). |
 | `comparator` | `callable \| None` | `None` | `(new: dict, stored: dict) → bool`. Returns `True` when the incoming record should replace the stored one. If `None` and `order_cols` is set, built automatically. If both are `None`, no deduplication ordering is applied. |
@@ -278,20 +276,6 @@ def enrich_item(df):
 
 # No explicit schema needed — it is inferred from enrich_item(items_df)
 StreamInput(items_df, "item", min_count=1, max_count=None, transform=enrich_item)
-```
-
-When using `InputSpec` directly, the schema must reflect the shape **after** the transform:
-
-```python
-enriched_item_schema = T.StructType([
-    T.StructField("order_id",   T.StringType(),  False),
-    T.StructField("sku",        T.StringType(),  True),
-    T.StructField("qty",        T.IntegerType(), True),
-    T.StructField("price",      T.DoubleType(),  True),
-    T.StructField("line_total", T.DoubleType(),  True),  # added by transform
-])
-
-InputSpec("item", enriched_item_schema, min_count=1, max_count=None, transform=enrich_item)
 ```
 
 ---
@@ -351,13 +335,12 @@ inputs = [
     StreamInput(orders_df, "order", min_count=1, max_count=1),
     StreamInput(items_df,  "item",  min_count=1, max_count=None),
 ]
-specs = [inp.to_spec() for inp in inputs]
 
 # output_schema is required when using a custom formatter
 unified = union_streams(tag_stream(orders_df, "order"), tag_stream(items_df, "item"))
 result = make_transform_with_state(
     key_cols=["order_id"],
-    specs=specs,
+    inputs=inputs,
     output_mode=my_formatter,
     output_schema=output_schema,
 )(unified)
@@ -382,9 +365,9 @@ def my_formatter(key_values, current_state):
 
 | Factory | Signature | Description |
 |---------|-----------|-------------|
-| `make_flat_output` | `(key_cols, specs, output_schema=None)` | Built-in FLAT layout. |
-| `make_struct_output` | `(key_cols, specs, output_schema=None)` | Built-in STRUCT layout. |
-| `make_variant_output` | `(key_cols, specs, output_schema=None)` | Built-in VARIANT layout (internal JSON strings; `parse_json` applied by `make_transform_with_state`). |
+| `make_flat_output` | `(key_cols, inputs, output_schema=None)` | Built-in FLAT layout. |
+| `make_struct_output` | `(key_cols, inputs, output_schema=None)` | Built-in STRUCT layout. |
+| `make_variant_output` | `(key_cols, inputs, output_schema=None)` | Built-in VARIANT layout (internal JSON strings; `parse_json` applied by `make_transform_with_state`). |
 
 ---
 
@@ -683,7 +666,6 @@ inputs = [
     StreamInput(items_df,    "item",    min_count=1, max_count=None),
     StreamInput(payments_df, "payment", min_count=1, max_count=1),
 ]
-specs = [inp.to_spec() for inp in inputs]
 
 unified = union_streams(
     tag_stream(orders_df,   "order"),
@@ -693,7 +675,7 @@ unified = union_streams(
 
 join_fn = make_transform_with_state(
     key_cols=["order_id"],
-    specs=specs,
+    inputs=inputs,
     output_mode=OutputMode.STRUCT,
     time_mode="None",             # "None" | "ProcessingTime" | "EventTime"
 )
@@ -704,7 +686,7 @@ result = join_fn(unified)
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `key_cols` | `list[str]` | — | Column names to group/join on. |
-| `specs` | `list[InputSpec]` | — | One `InputSpec` per input stream type. |
+| `inputs` | `list[StreamInput]` | — | One `StreamInput` per input stream type. Schema is inferred from each DataFrame. |
 | `output_mode` | `OutputMode \| callable` | `OutputMode.STRUCT` | Built-in output mode or a custom `OutputFormatter` callable. |
 | `output_schema` | `StructType \| None` | `None` | Explicit output schema. If `None`, inferred automatically for built-in modes. **Required** for custom formatters. |
 | `time_mode` | `str` | `"None"` | Spark time mode for `transformWithState`. |
@@ -779,7 +761,7 @@ inp = StreamInput(
 
 Use these when you need the output schema before running the join (e.g. to pre-create a Delta table or validate against a schema registry).
 
-When using `StreamInput`, you can obtain the specs with their inferred schemas via `inp.to_spec()`:
+Pass the list of `StreamInput` objects directly — schema is inferred from each DataFrame automatically:
 
 ```python
 from spark4_streaming_joins import (
@@ -794,16 +776,14 @@ inputs = [
     StreamInput(items_df,    "item",    min_count=1, max_count=None),
     StreamInput(payments_df, "payment", min_count=1, max_count=1),
 ]
-# Derive specs with inferred schemas
-specs = [inp.to_spec() for inp in inputs]
 
-struct_schema  = build_struct_schema( ["order_id"], specs)
+struct_schema  = build_struct_schema( ["order_id"], inputs)
 # order_id | order struct | item array<struct> | payment struct
 
-flat_schema    = build_flat_schema(   ["order_id"], specs)
+flat_schema    = build_flat_schema(   ["order_id"], inputs)
 # order_id | customer | total | sku | qty | price | method | status
 
-variant_schema = build_variant_schema(["order_id"], specs)
+variant_schema = build_variant_schema(["order_id"], inputs)
 # order_id | order VARIANT | item VARIANT | payment VARIANT
 
 # Pre-create a Delta table with the correct schema
@@ -867,9 +847,6 @@ result = stateful_streaming_join(
 Set `min_count=0` to mark a stream as optional. The join emits output even if that stream has no record yet — the corresponding output column will be `null`.
 
 ```python
-specs = [
-    InputSpec("order",    order_schema,    min_count=1, max_count=1),   # required
-```python
 result = stateful_streaming_join(
     inputs=[
         StreamInput(orders_df,   "order",    min_count=1, max_count=1),
@@ -902,7 +879,6 @@ inputs = [
     StreamInput(items_df,    "item",    min_count=1, max_count=None),
     StreamInput(payments_df, "payment", min_count=1, max_count=1),
 ]
-specs    = [inp.to_spec() for inp in inputs]
 key_cols = ["order_id"]
 
 # Step 1: Tag each stream
@@ -914,14 +890,14 @@ tagged_payments = tag_stream(payments_df, "payment")
 unified = union_streams(tagged_orders, tagged_items, tagged_payments)
 
 # Step 3: Build the output schema
-output_schema = build_struct_schema(key_cols, specs)
+output_schema = build_struct_schema(key_cols, inputs)
 
 # Step 4: Instantiate the stateful processor
 #         (pass a custom OutputFormatter callable instead of OutputMode
 #          for bespoke output shapes)
 processor = StreamingJoinProcessor(
     key_cols=key_cols,
-    specs=specs,
+    inputs=inputs,
     output_schema=output_schema,
     output_mode=OutputMode.STRUCT,   # or a custom callable
 )
@@ -947,7 +923,7 @@ result = (
 |--------|------|-------------|
 | `stateful_streaming_join` | function | High-level entry point. Accepts a `List[StreamInput]` (preferred) or `streams` dict + `specs` list. Returns a joined streaming DataFrame. |
 | `StreamInput` | dataclass | Combines a DataFrame with its join configuration. Schema is inferred automatically from the DataFrame (after optional transform). |
-| `InputSpec` | dataclass | Lower-level per-stream configuration: `name`, `schema` (optional), `min_count`, `max_count`, `transform`, `sub_key_cols`, `order_cols`, `comparator`. |
+| `InputSpec` | dataclass | Lower-level per-stream configuration: `name`, `min_count`, `max_count`, `transform`, `sub_key_cols`, `order_cols`, `comparator`. Schema is not stored here — use `StreamInput` to carry schema. |
 | `OutputMode` | enum | `STRUCT`, `FLAT`, `VARIANT`. Built-in output layouts. A custom `OutputFormatter` callable may also be passed anywhere `OutputMode` is accepted. |
 | `OutputFormatter` | type alias | `Callable[[dict, dict], Iterator[Row]]` — signature for custom output formatters. |
 | `StreamingJoinProcessor` | class | Core `StatefulProcessor` subclass. Use directly when building the pipeline manually. |
