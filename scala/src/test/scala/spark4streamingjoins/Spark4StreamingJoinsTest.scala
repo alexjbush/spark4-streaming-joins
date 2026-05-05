@@ -243,7 +243,7 @@ class OutputFormatterTest extends SparkTestSuite {
     val rows = emit(Map("order_id" -> "O1"), state).toSeq
     rows.length shouldBe 1
     rows.head.getAs[Row]("order").getAs[String]("customer") shouldBe "Alice"
-    rows.head.getAs[Array[Row]]("item").length shouldBe 1
+    rows.head.getAs[scala.collection.Seq[Row]]("item").length shouldBe 1
   }
 
   test("makeStructOutput null for missing optional") {
@@ -335,7 +335,7 @@ class StreamingIntegrationTest extends SparkTestSuite {
 
     val o1 = collected.find(_.getAs[String]("order_id") == "O1").get
     o1.getAs[Row]("order").getAs[String]("customer") shouldBe "Alice"
-    o1.getAs[Array[Row]]("item").length shouldBe 2
+    o1.getAs[scala.collection.Seq[Row]]("item").length shouldBe 2
   }
 
   test("FLAT mode: two items produce two rows (Cartesian)") {
@@ -451,7 +451,7 @@ class StreamingIntegrationTest extends SparkTestSuite {
       "test_subkey_dedup"
     )
     collected.length shouldBe 1
-    val itemArray = collected.head.getAs[Array[Row]]("item")
+    val itemArray = collected.head.getAs[scala.collection.Seq[Row]]("item")
     itemArray.length shouldBe 2
     val i1 = itemArray.find(_.getAs[String]("item_id") == "I1").get
     i1.getAs[Int]("qty") shouldBe 20  // v2 retained
@@ -539,7 +539,7 @@ class StreamingIntegrationTest extends SparkTestSuite {
     val collected = spark.sql("SELECT * FROM test_hl_api").collect().toSeq
     collected.length shouldBe 1
     collected.head.getAs[Row]("order").getAs[String]("customer") shouldBe "Alice"
-    collected.head.getAs[Array[Row]]("item").length shouldBe 2
+    collected.head.getAs[scala.collection.Seq[Row]]("item").length shouldBe 2
   }
 
   test("per-stream transform applied before joining") {

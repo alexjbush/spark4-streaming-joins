@@ -176,7 +176,8 @@ package object spark4streamingjoins {
             rowMap(outName) = value
           }
         }
-        Row.fromSeq(schema.fields.map(f => rowMap.getOrElse(f.name, null)))
+        val values = schema.fields.map(f => rowMap.getOrElse(f.name, null))
+        new org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema(values, schema)
       }
     }
   }
@@ -192,6 +193,11 @@ package object spark4streamingjoins {
     // Extract only serializable data — avoid capturing DataFrame references
     val inputMetas: Seq[(String, Option[Int])] = inputs.map(inp => inp.name -> inp.maxCount)
 
+    def makeDataRow(rec: Map[String, Any], dataSchema: StructType): Row = {
+      val values = dataSchema.fields.map(f => rec.getOrElse(f.name, null))
+      new org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema(values, dataSchema)
+    }
+
     (keyValues: Map[String, Any], currentState: Map[String, Seq[Map[String, Any]]]) => {
       val rowMap = mutable.Map[String, Any](keyValues.toSeq: _*)
       for ((name, maxCount) <- inputMetas) {
@@ -201,17 +207,15 @@ package object spark4streamingjoins {
           case None =>
             rowMap(name) =
               if (records.isEmpty) null
-              else records.map(rec => Row.fromSeq(dataSchema.fields.map(f => rec.getOrElse(f.name, null)))).toArray
+              else records.map(rec => makeDataRow(rec, dataSchema)).toSeq
           case Some(_) =>
             rowMap(name) =
               if (records.isEmpty) null
-              else {
-                val rec = records.head
-                Row.fromSeq(dataSchema.fields.map(f => rec.getOrElse(f.name, null)))
-              }
+              else makeDataRow(records.head, dataSchema)
         }
       }
-      Iterator.single(Row.fromSeq(schema.fields.map(f => rowMap.getOrElse(f.name, null))))
+      val values = schema.fields.map(f => rowMap.getOrElse(f.name, null))
+      Iterator.single(new org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema(values, schema))
     }
   }
 

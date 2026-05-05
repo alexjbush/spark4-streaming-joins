@@ -180,7 +180,7 @@ class StreamingJoinProcessor(
     with Serializable {
 
   // Strip non-serializable transform; comparator is either None or a user lambda
-  private val specList: Seq[InputSpec] = inputs.map(_.toSpec.copy(transform = None))
+  private val specList: Seq[InputSpec] = inputs.map(_.toSpec)
   private val specsByName: Map[String, InputSpec] =
     specList.map(s => s.name -> s).toMap
   private val dataSchemasByName: Map[String, StructType] =
