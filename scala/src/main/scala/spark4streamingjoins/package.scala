@@ -1,4 +1,4 @@
-import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.{DataFrame, Encoders, Row}
 import org.apache.spark.sql.functions.{col, lit, parse_json, struct, to_json}
 import org.apache.spark.sql.streaming.TimeMode
 import org.apache.spark.sql.types._
@@ -361,9 +361,25 @@ package object spark4streamingjoins {
       case other             => throw new IllegalArgumentException(s"Unknown timeMode: $other")
     }
 
-    df: DataFrame => StreamingJoinHelper.applyTransformWithState(
-      processor, df, keyCols, internalSchema, timeModeParsed, applyVariantPost, inputs
-    )
+    df: DataFrame => {
+      val keySchema     = StructType(keyCols.map(k => df.schema(k)))
+      val keyEncoder    = Encoders.row(keySchema)
+      implicit val outputEncoder: org.apache.spark.sql.Encoder[Row] = Encoders.row(internalSchema)
+
+      val grouped = df.groupByKey(
+        { row: Row => Row.fromSeq(keyCols.map(k => row.getAs[Any](k))) },
+        keyEncoder
+      )
+
+      val base = grouped
+        .transformWithState(processor, timeModeParsed, org.apache.spark.sql.streaming.OutputMode.Update())
+        .toDF(internalSchema.fieldNames: _*)
+
+      if (applyVariantPost)
+        inputs.foldLeft(base) { (acc, inp) => acc.withColumn(inp.name, parse_json(col(inp.name))) }
+      else
+        base
+    }
   }
 
   /** Perform a stateful streaming join across multiple input streams.
