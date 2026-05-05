@@ -1,6 +1,6 @@
 # spark4-realtime-joins
 
-A single-file PySpark 4 library for **stateful streaming joins** across multiple input stream types, built on the Spark 4 [`transformWithState`](https://docs.databricks.com/aws/en/stateful-applications/) API.
+A PySpark 4 library for **stateful streaming joins** across multiple input stream types, built on the Spark 4 [`transformWithState`](https://docs.databricks.com/aws/en/stateful-applications/) and `transformWithStateInPandas` APIs.  A complete equivalent implementation is also available for **Scala**.
 
 ---
 
@@ -39,8 +39,10 @@ A single-file PySpark 4 library for **stateful streaming joins** across multiple
     - [Composite join keys](#composite-join-keys)
     - [Optional streams](#optional-streams)
     - [Building the pipeline manually](#building-the-pipeline-manually)
-12. [Public API reference](#public-api-reference)
-13. [Running the tests](#running-the-tests)
+12. [Pandas implementation (`transformWithStateInPandas`)](#pandas-implementation)
+13. [Scala implementation](#scala-implementation)
+14. [Public API reference](#public-api-reference)
+15. [Running the tests](#running-the-tests)
 
 ---
 
@@ -917,16 +919,185 @@ result = (
 
 ---
 
+## Pandas implementation
+
+`spark4_streaming_joins` ships a second stateful processor, `PandasStreamingJoinProcessor`, that is a **drop-in replacement** for `StreamingJoinProcessor` but uses the `transformWithStateInPandas` API.  The join semantics, output schemas, and state-management logic are identical — only the row-exchange format changes (pandas DataFrames instead of PySpark `Row` objects).
+
+### Choosing the implementation
+
+Pass `use_pandas=True` to any of the high-level functions to switch:
+
+```python
+from spark4_streaming_joins import StreamInput, OutputMode, stateful_streaming_join
+
+result = stateful_streaming_join(
+    inputs=[
+        StreamInput(orders_df, "order", min_count=1, max_count=1),
+        StreamInput(items_df,  "item",  min_count=1, max_count=None),
+    ],
+    key_cols=["order_id"],
+    output_mode=OutputMode.STRUCT,
+    use_pandas=True,          # ← switch to transformWithStateInPandas
+)
+```
+
+The same flag is available on `make_transform_with_state`:
+
+```python
+from spark4_streaming_joins import make_transform_with_state, OutputMode
+
+transform_fn = make_transform_with_state(
+    key_cols=["order_id"],
+    inputs=inputs,
+    output_mode=OutputMode.STRUCT,
+    use_pandas=True,
+)
+result = transform_fn(unified_streaming_df)
+```
+
+### Using `PandasStreamingJoinProcessor` directly
+
+For full manual control over the pipeline:
+
+```python
+from spark4_streaming_joins import PandasStreamingJoinProcessor, build_struct_schema
+
+output_schema = build_struct_schema(["order_id"], inputs)
+processor = PandasStreamingJoinProcessor(
+    key_cols=["order_id"],
+    inputs=inputs,
+    output_schema=output_schema,
+    output_mode=OutputMode.STRUCT,
+)
+
+result = (
+    unified_streaming_df
+    .groupBy("order_id")
+    .transformWithStateInPandas(
+        processor,
+        outputStructType=output_schema,
+        outputMode="update",
+        timeMode="None",
+    )
+)
+```
+
+### Choosing between implementations
+
+| | `StreamingJoinProcessor` | `PandasStreamingJoinProcessor` |
+|---|---|---|
+| API | `transformWithState` | `transformWithStateInPandas` |
+| Row format | `pyspark.sql.Row` | `pandas.DataFrame` |
+| Output format | `Iterator[Row]` | `Iterator[pd.DataFrame]` |
+| Semantics | Identical | Identical |
+| Dependencies | None beyond PySpark | `pandas` |
+
+Both produce the same output schema and join results.  Use the pandas variant if you prefer a pandas-native exchange or if your environment already has pandas.
+
+---
+
+## Scala implementation
+
+A complete equivalent of the Python library is available in the `scala/` directory.  It exposes the same concepts (``InputSpec``, ``StreamInput``, ``OutputMode``, ``StreamingJoinProcessor``) and high-level entry point (``statefulStreamingJoin``) in idiomatic Scala.
+
+### Project layout
+
+```
+scala/
+├── build.sbt
+├── project/
+│   └── build.properties
+└── src/
+    ├── main/scala/spark4streamingjoins/
+    │   └── Spark4StreamingJoins.scala
+    └── test/scala/spark4streamingjoins/
+        └── Spark4StreamingJoinsTest.scala
+```
+
+### Quick start (Scala)
+
+```scala
+import org.apache.spark.sql.SparkSession
+import spark4streamingjoins._
+
+val spark = SparkSession.builder()
+  .appName("my-streaming-join")
+  .config(
+    "spark.sql.streaming.stateStore.providerClass",
+    "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider"
+  )
+  .getOrCreate()
+
+// ── 1. Declare inputs ────────────────────────────────────────────────────────
+
+val inputs = Seq(
+  StreamInput(ordersDf,  "order",   minCount = 1, maxCount = Some(1)),
+  StreamInput(itemsDf,   "item",    minCount = 1, maxCount = None),
+  StreamInput(paymentDf, "payment", minCount = 1, maxCount = Some(1)),
+)
+
+// ── 2. Join ──────────────────────────────────────────────────────────────────
+
+val result = statefulStreamingJoin(
+  inputs   = inputs,
+  keyCols  = Seq("order_id"),
+  outputMode = Left(OutputMode.Struct),
+)
+
+// ── 3. Write ─────────────────────────────────────────────────────────────────
+
+result.writeStream
+  .outputMode("update")
+  .format("delta")
+  .option("checkpointLocation", "/checkpoints/order-join")
+  .start("/tables/order-complete")
+```
+
+### Scala API reference
+
+| Symbol | Kind | Description |
+|--------|------|-------------|
+| `statefulStreamingJoin` | function | High-level entry point. |
+| `StreamInput` | class | Combines a DataFrame with its join configuration. |
+| `InputSpec` | case class | Lower-level per-stream configuration (no DataFrame). |
+| `OutputMode` | sealed trait | `Struct`, `Flat`, `Variant` |
+| `OutputFormatter` | type alias | `(Map[String,Any], Map[String,Seq[Map[String,Any]]]) => Iterator[Row]` |
+| `StreamingJoinProcessor` | class | Core `StatefulProcessor[Row, Row, Row]` subclass. |
+| `makeSequenceComparator` | function | Build a major-to-minor column comparator. |
+| `buildStructSchema` | function | Output schema for `OutputMode.Struct`. |
+| `buildFlatSchema` | function | Output schema for `OutputMode.Flat`. |
+| `buildVariantSchema` | function | Output schema for `OutputMode.Variant`. |
+| `makeFlatOutput` | function | FLAT formatter factory. |
+| `makeStructOutput` | function | STRUCT formatter factory. |
+| `makeVariantOutput` | function | VARIANT formatter factory. |
+| `tagStream` | function | Add `_stream_type` column. |
+| `packToStruct` | function | Collapse non-key columns into a StructType column. |
+| `packToVariant` | function | Collapse non-key columns into a VariantType column. |
+| `unionStreams` | function | `unionByName(allowMissingColumns=true)` across tagged DataFrames. |
+| `makeTransformWithState` | function | Return a `DataFrame => DataFrame` wrapping `groupByKey + transformWithState`. |
+| `makePackToStructTransform` | function | Return a `DataFrame => DataFrame` applying `packToStruct`. |
+| `makePackToVariantTransform` | function | Return a `DataFrame => DataFrame` applying `packToVariant`. |
+
+### Building the Scala library
+
+```bash
+cd scala
+sbt compile
+```
+
+---
+
 ## Public API reference
 
 | Symbol | Kind | Description |
 |--------|------|-------------|
-| `stateful_streaming_join` | function | High-level entry point. Accepts a `List[StreamInput]` (preferred) or `streams` dict + `specs` list. Returns a joined streaming DataFrame. |
+| `stateful_streaming_join` | function | High-level entry point. Accepts a `List[StreamInput]` (preferred) or `streams` dict + `specs` list. Returns a joined streaming DataFrame. Supports `use_pandas=True` for `transformWithStateInPandas`. |
 | `StreamInput` | dataclass | Combines a DataFrame with its join configuration. Schema is inferred automatically from the DataFrame (after optional transform). |
 | `InputSpec` | dataclass | Lower-level per-stream configuration: `name`, `min_count`, `max_count`, `transform`, `sub_key_cols`, `order_cols`, `comparator`. Schema is not stored here — use `StreamInput` to carry schema. |
 | `OutputMode` | enum | `STRUCT`, `FLAT`, `VARIANT`. Built-in output layouts. A custom `OutputFormatter` callable may also be passed anywhere `OutputMode` is accepted. |
 | `OutputFormatter` | type alias | `Callable[[dict, dict], Iterator[Row]]` — signature for custom output formatters. |
-| `StreamingJoinProcessor` | class | Core `StatefulProcessor` subclass. Use directly when building the pipeline manually. |
+| `StreamingJoinProcessor` | class | Core `StatefulProcessor` subclass for `transformWithState`. |
+| `PandasStreamingJoinProcessor` | class | Pandas `StatefulProcessor` subclass for `transformWithStateInPandas`. Drop-in replacement for `StreamingJoinProcessor`. |
 | `make_sequence_comparator` | function | Build a major-to-minor column comparator for use in `InputSpec.comparator`. |
 | `build_struct_schema` | function | Infer the output `StructType` for `OutputMode.STRUCT` (arrays for `max_count=None`). |
 | `build_flat_schema` | function | Infer the output `StructType` for `OutputMode.FLAT`. |
@@ -938,7 +1109,7 @@ result = (
 | `pack_to_struct` | function | Collapse non-key columns into a single `StructType` column. |
 | `pack_to_variant` | function | Collapse non-key columns into a single `VariantType` column (Spark 4+). |
 | `union_streams` | function | `unionByName(allowMissingColumns=True)` across multiple tagged DataFrames. |
-| `make_transform_with_state` | function | Return a `df → df` callable wrapping `groupBy + transformWithState`. |
+| `make_transform_with_state` | function | Return a `df → df` callable wrapping `groupBy + transformWithState` (or `transformWithStateInPandas` when `use_pandas=True`). |
 | `make_pack_to_struct_transform` | function | Return a `df → df` callable that applies `pack_to_struct`. |
 | `make_pack_to_variant_transform` | function | Return a `df → df` callable that applies `pack_to_variant`. |
 
@@ -946,9 +1117,20 @@ result = (
 
 ## Running the tests
 
+### Python
+
 ```bash
 pip install pytest pandas pyarrow grpcio "protobuf>=5.0"
 python -m pytest test_spark4_streaming_joins.py -v
 ```
 
-The test suite covers pure-Python schema logic, `StreamInput` schema inference, mock-state processor logic (including deduplication), built-in and custom output formatter factories, batch DataFrame helpers, and full end-to-end streaming integration tests with a real RocksDB-backed Spark session.
+The test suite covers pure-Python schema logic, `StreamInput` schema inference, mock-state processor logic (including deduplication), built-in and custom output formatter factories, batch DataFrame helpers, full end-to-end streaming integration tests for both `transformWithState` and `transformWithStateInPandas`, and the high-level `stateful_streaming_join` API.
+
+### Scala
+
+```bash
+cd scala
+sbt test
+```
+
+The Scala test suite covers comparator logic, `InputSpec` validation, schema builders, DataFrame helpers, output formatter factories, and full streaming integration tests using a local RocksDB-backed Spark session.

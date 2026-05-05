@@ -2,7 +2,7 @@
 spark4_streaming_joins
 ======================
 A PySpark 4 library for multi-input stateful streaming joins using the
-``transformWithState`` API.
+``transformWithState`` and ``transformWithStateInPandas`` APIs.
 
 Public surface
 --------------
@@ -13,6 +13,9 @@ Classes
                           schema is inferred automatically from the DataFrame
     OutputMode          – built-in output layout sentinels (FLAT, STRUCT, VARIANT)
     StreamingJoinProcessor – core :class:`StatefulProcessor` subclass
+    PandasStreamingJoinProcessor – :class:`StatefulProcessor` subclass for use
+                          with ``transformWithStateInPandas``; rows are
+                          exchanged as :class:`pandas.DataFrame` objects
 
 Comparator helpers
     make_sequence_comparator – build a major-to-minor column comparator
@@ -1062,6 +1065,160 @@ class StreamingJoinProcessor(StatefulProcessor):
 
 
 # ---------------------------------------------------------------------------
+# Pandas stateful processor (transformWithStateInPandas)
+# ---------------------------------------------------------------------------
+
+_PANDAS_INT_TYPES = (
+    T.ByteType,
+    T.ShortType,
+    T.IntegerType,
+    T.LongType,
+)
+
+
+def _cast_pandas_int_fields(
+    row_dict: Dict[str, Any], schema: T.StructType
+) -> Dict[str, Any]:
+    """Return a copy of *row_dict* with float values cast to ``int`` for
+    integer-typed fields.
+
+    When streaming DataFrames are unioned with ``allowMissingColumns=True``
+    and then partitioned through ``transformWithStateInPandas``, pandas
+    promotes integer columns to ``float64`` in rows where other streams have
+    ``NULL`` for those columns.  Arrow cannot round-trip ``float`` values
+    through an ``IntegerType`` state schema, so we normalise here.
+    """
+    if not any(isinstance(f.dataType, _PANDAS_INT_TYPES) for f in schema.fields):
+        return row_dict  # fast-path: no int columns
+    result = dict(row_dict)
+    for fld in schema.fields:
+        if isinstance(fld.dataType, _PANDAS_INT_TYPES):
+            val = result.get(fld.name)
+            if isinstance(val, float) and not __import__("math").isnan(val):
+                result[fld.name] = int(val)
+    return result
+
+
+class PandasStreamingJoinProcessor(StreamingJoinProcessor):
+    """Stateful processor variant for use with ``transformWithStateInPandas``.
+
+    This class has the identical join semantics and state-management logic as
+    :class:`StreamingJoinProcessor`, but ``handleInputRows`` exchanges data as
+    :class:`pandas.DataFrame` objects rather than :class:`~pyspark.sql.types.Row`
+    objects, which is required by the ``transformWithStateInPandas`` API.
+
+    All constructor parameters, state initialisation, deduplication, and output
+    formatting are inherited unchanged.  The only difference is how rows enter
+    and leave the method.
+
+    Parameters
+    ----------
+    key_cols:
+        Names of the grouping (join-key) columns.
+    inputs:
+        List of :class:`StreamInput` objects.
+    output_schema:
+        Schema for rows yielded by :meth:`handleInputRows`.
+    output_mode:
+        Controls how joined records are formatted.
+    """
+
+    def handleInputRows(  # type: ignore[override]
+        self,
+        key: Any,
+        rows: Iterator[Any],  # Iterator[pd.DataFrame]
+        timerValues: TimerValues,
+    ) -> Iterator[Any]:  # Iterator[pd.DataFrame]
+        """Process incoming pandas DataFrames for *key* and optionally emit
+        joined records as a pandas DataFrame."""
+        import pandas as pd
+
+        known_types: set = set(self._specs.keys())
+
+        # ── 1. Collect incoming rows by type ─────────────────────────────
+        new_rows_by_type: Dict[str, List[tuple]] = {}
+        for df in rows:
+            # Detect the stream-type column.  When Arrow serialises the
+            # DataFrame for the Python worker it may rename columns whose
+            # names begin with '_' to a positional token (e.g. '_stream_type'
+            # → '_2').  We locate the column by checking which column's
+            # non-null values are all recognised stream-type names.
+            stream_type_col: Optional[str] = None
+            if _STREAM_TYPE_COL in df.columns:
+                stream_type_col = _STREAM_TYPE_COL
+            else:
+                for col_name in df.columns:
+                    col_vals = set(df[col_name].dropna().astype(str).unique())
+                    if col_vals and col_vals.issubset(known_types):
+                        stream_type_col = col_name
+                        break
+            if stream_type_col is None:
+                continue
+
+            for _, row_series in df.iterrows():
+                # pandas represents None as NaN for numeric dtypes; normalise.
+                row_dict: Dict[str, Any] = {
+                    k: (
+                        None
+                        if (
+                            v is None
+                            or (isinstance(v, float) and pd.isna(v))
+                        )
+                        else v
+                    )
+                    for k, v in row_series.to_dict().items()
+                }
+                stream_type: str = row_dict.get(stream_type_col, "")
+                if stream_type not in self._specs:
+                    continue
+                # Re-map the (possibly renamed) stream-type column so that
+                # _dict_to_tuple can find data fields by their original names.
+                if stream_type_col != _STREAM_TYPE_COL:
+                    row_dict[_STREAM_TYPE_COL] = row_dict.pop(stream_type_col)
+                # pandas promotes int columns to float64 when NaN values are
+                # present (union of streams).  Cast back to int so that Arrow
+                # can round-trip the values through the state store schema and
+                # produce the correct output types.
+                data_schema = self._data_schemas[stream_type]
+                row_dict = _cast_pandas_int_fields(row_dict, data_schema)
+                data_tuple = _dict_to_tuple(row_dict, data_schema)
+                new_rows_by_type.setdefault(stream_type, []).append(data_tuple)
+
+        # ── 2. Update state ───────────────────────────────────────────────
+        for stream_type, data_tuples in new_rows_by_type.items():
+            spec = self._specs[stream_type]
+            state = self._states[stream_type]
+            data_schema = self._data_schemas[stream_type]
+            if spec.max_count == 1:
+                self._update_value_state(spec, state, data_schema, data_tuples)
+            elif spec.sub_key_cols:
+                self._update_list_state_with_dedup(
+                    spec, state, data_schema, data_tuples
+                )
+            else:
+                state.appendList(data_tuples)
+
+        # ── 3. Collect current state into memory ─────────────────────────
+        current_state = self._collect_current_state()
+
+        # ── 4. Check cardinality constraints ─────────────────────────────
+        if not self._required_satisfied(current_state):
+            return
+
+        # ── 5. Emit joined rows as a pandas DataFrame ─────────────────────
+        key_values = self._parse_key(key)
+        output_rows = list(self._emit_fn(key_values, current_state))
+        if output_rows:
+            col_names = [f.name for f in self._output_schema.fields]
+            output_dicts = [
+                {c: row_obj.asDict(recursive=True).get(c) for c in col_names}
+                for row_obj in output_rows
+            ]
+            yield pd.DataFrame(output_dicts, columns=col_names)
+
+
+
+# ---------------------------------------------------------------------------
 # DataFrame helper functions
 # ---------------------------------------------------------------------------
 
@@ -1245,14 +1402,16 @@ def make_transform_with_state(
     output_mode: Union[OutputMode, "OutputFormatter"] = OutputMode.STRUCT,
     output_schema: Optional[T.StructType] = None,
     time_mode: str = "None",
+    use_pandas: bool = False,
 ) -> Callable[[DataFrame], DataFrame]:
     """Return a ``DataFrame → DataFrame`` transform that applies the stateful join.
 
     The returned callable expects a *unified* streaming DataFrame that has
     already been tagged and unioned (i.e. the output of
     :func:`union_streams`).  It groups by *key_cols*, applies
-    ``transformWithState``, and — for :attr:`OutputMode.VARIANT` — converts
-    the internal JSON-string columns to native ``VARIANT`` columns via
+    ``transformWithState`` (or ``transformWithStateInPandas`` when
+    *use_pandas* is ``True``), and — for :attr:`OutputMode.VARIANT` —
+    converts the internal JSON-string columns to native ``VARIANT`` columns via
     :func:`~pyspark.sql.functions.parse_json`.
 
     Parameters
@@ -1276,6 +1435,12 @@ def make_transform_with_state(
     time_mode:
         Spark ``transformWithState`` time mode: ``"None"`` (default),
         ``"ProcessingTime"``, or ``"EventTime"``.
+    use_pandas:
+        When ``True``, use :class:`PandasStreamingJoinProcessor` with
+        ``transformWithStateInPandas`` instead of the default
+        :class:`StreamingJoinProcessor` with ``transformWithState``.
+        Both implementations produce identical output; choose the pandas
+        variant when you prefer pandas-native row exchange.
 
     Returns
     -------
@@ -1313,16 +1478,29 @@ def make_transform_with_state(
         )
         apply_variant_postprocess = om == OutputMode.VARIANT
 
-    processor = StreamingJoinProcessor(key_cols, inputs, internal_schema, output_mode)
+    if use_pandas:
+        processor: StatefulProcessor = PandasStreamingJoinProcessor(
+            key_cols, inputs, internal_schema, output_mode
+        )
+    else:
+        processor = StreamingJoinProcessor(key_cols, inputs, internal_schema, output_mode)
 
     def _transform(df: DataFrame) -> DataFrame:
         grouped = df.groupBy(*[F.col(k) for k in key_cols])
-        result: DataFrame = grouped.transformWithState(
-            processor,
-            outputStructType=internal_schema,
-            outputMode="update",
-            timeMode=time_mode,
-        )
+        if use_pandas:
+            result: DataFrame = grouped.transformWithStateInPandas(
+                processor,
+                outputStructType=internal_schema,
+                outputMode="update",
+                timeMode=time_mode,
+            )
+        else:
+            result = grouped.transformWithState(
+                processor,
+                outputStructType=internal_schema,
+                outputMode="update",
+                timeMode=time_mode,
+            )
         if apply_variant_postprocess:
             for inp in inputs:
                 result = result.withColumn(
@@ -1345,6 +1523,7 @@ def stateful_streaming_join(
     output_mode: Union[OutputMode, "OutputFormatter"] = OutputMode.STRUCT,
     output_schema: Optional[T.StructType] = None,
     time_mode: str = "None",
+    use_pandas: bool = False,
 ) -> DataFrame:
     """Perform a stateful streaming join across multiple input streams.
 
@@ -1385,6 +1564,11 @@ def stateful_streaming_join(
         custom callable.
     time_mode:
         Spark ``transformWithState`` time mode.
+    use_pandas:
+        When ``True``, delegates to ``transformWithStateInPandas`` via
+        :class:`PandasStreamingJoinProcessor`.  The output is identical to
+        the default (``False``) behaviour; choose the pandas variant when
+        you prefer pandas-native row exchange.
 
     Returns
     -------
@@ -1410,6 +1594,18 @@ def stateful_streaming_join(
     ...     ],
     ...     key_cols=["order_id"],
     ...     output_mode=OutputMode.STRUCT,
+    ... )
+
+    **Using the pandas implementation (drop-in replacement):**
+
+    >>> result = stateful_streaming_join(
+    ...     inputs=[
+    ...         StreamInput(orders_df, "order", min_count=1, max_count=1),
+    ...         StreamInput(items_df,  "item",  min_count=1, max_count=None),
+    ...     ],
+    ...     key_cols=["order_id"],
+    ...     output_mode=OutputMode.STRUCT,
+    ...     use_pandas=True,
     ... )
 
     **Legacy — using streams dict + InputSpec list:**
@@ -1466,6 +1662,7 @@ def stateful_streaming_join(
 
     unified = union_streams(*tagged)
     transform_fn = make_transform_with_state(
-        key_cols, stream_inputs, output_mode, output_schema, time_mode
+        key_cols, stream_inputs, output_mode, output_schema, time_mode,
+        use_pandas=use_pandas,
     )
     return transform_fn(unified)
