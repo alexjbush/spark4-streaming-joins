@@ -1,7 +1,6 @@
 package spark4streamingjoins
 
-import org.apache.spark.sql.{DataFrame, Row, SparkSession}
-import org.apache.spark.sql.functions.{col, lit, parse_json, struct, to_json}
+import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.streaming.{
   StatefulProcessor,
   StatefulProcessorHandle,
@@ -365,9 +364,11 @@ class StreamingJoinProcessor(
 
 // ---------------------------------------------------------------------------
 // Helper object for Spark streaming API calls
-// (package objects have restricted access to certain Spark internal APIs)
 // ---------------------------------------------------------------------------
 
+/** Calls [[TransformWithStateBridge]] which lives in the org.apache.spark.sql
+  * package to access the private[sql] transformWithState method.
+  */
 private[spark4streamingjoins] object StreamingJoinHelper {
   import org.apache.spark.sql.functions.{col, parse_json}
 
@@ -375,17 +376,15 @@ private[spark4streamingjoins] object StreamingJoinHelper {
       processor: StreamingJoinProcessor,
       df: DataFrame,
       keyCols: Seq[String],
-      internalSchema: StructType,
+      internalSchema: org.apache.spark.sql.types.StructType,
       timeModeParsed: org.apache.spark.sql.streaming.TimeMode,
       applyVariantPost: Boolean,
       inputs: Seq[StreamInput]
   ): DataFrame = {
-    val keySchema     = StructType(keyCols.map(k => df.schema(k)))
+    val keySchema     = org.apache.spark.sql.types.StructType(keyCols.map(k => df.schema(k)))
     val keyEncoder    = org.apache.spark.sql.Encoders.row(keySchema)
     val outputEncoder = org.apache.spark.sql.Encoders.row(internalSchema)
 
-    // groupByKey with explicit encoder (Spark 4 API), then call transformWithState via
-    // the bridge object which lives in org.apache.spark.sql (private[sql] access required)
     val grouped = df.groupByKey(
       { row: Row => Row.fromSeq(keyCols.map(k => row.getAs[Any](k))) },
       keyEncoder
