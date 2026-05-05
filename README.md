@@ -1,4 +1,4 @@
-# spark4-realtime-joins
+# spark4-streaming-joins
 
 A PySpark 4 library for **stateful streaming joins** across multiple input stream types, built on the Spark 4 [`transformWithState`](https://docs.databricks.com/aws/en/stateful-applications/) and `transformWithStateInPandas` APIs.  A complete equivalent implementation is also available for **Scala**.
 
